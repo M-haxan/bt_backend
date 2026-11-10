@@ -1,10 +1,25 @@
 const Customer = require('../models/Customer');
 const Order = require('../models/Order');
 const CustomerLedger = require('../models/CustomerLedger');
+const Payment = require('../models/Payment');
+const AuditLog = require('../models/AuditLog');
 const asyncHandler = require('../middleware/asyncHandler');
+const httpError = require('../utils/httpError');
 const { getImageMetadata, deleteUploadedImage } = require('../config/cloudinary'); 
 const jwt = require('jsonwebtoken');
 const { customerFieldsFor } = require('../utils/customerFields');
+const { runInTransaction } = require('../utils/withTransaction');
+const { toMoney, round2 } = require('../utils/orderPricing');
+const { computeState, allocateDues, buildStatement } = require('../services/accountingCore');
+const {
+    loadAccountData,
+    recalculateCustomer,
+    createPayments,
+    assertAccountSane,
+    getOpenOrders,
+    withIdempotency,
+    toCoreOrder
+} = require('../services/accountingService');
 
 // Token generate karne ka function
 const generateToken = (id) => {
@@ -317,20 +332,53 @@ const updateCustomer = asyncHandler(async (req, res) => {
     res.status(200).json(updatedCustomer);
 });
 
-// 6. DELETING CUSTOMER
+// 6. DELETING CUSTOMER (Business Rule 9: only if no orders, no payments, zero khata)
 const deleteCustomer = asyncHandler(async (req, res) => {
     const customer = await Customer.findById(req.params.id);
     
     if (!customer) {
-        res.status(404);
-        throw new Error('Customer not found');
+        throw httpError(404, 'Customer not found');
+    }
+
+    const orderCount = await Order.countDocuments({ customer: customer._id });
+    if (orderCount > 0) {
+        throw httpError(400, 'Cannot delete customer with existing orders');
+    }
+
+    const paymentCount = await Payment.countDocuments({ customer: customer._id });
+    if (paymentCount > 0) {
+        throw httpError(400, 'Cannot delete customer with existing payment records');
+    }
+
+    const khata = Math.abs(Number(customer.khataBalance) || 0);
+    if (khata > 0.01) {
+        throw httpError(400, 'Cannot delete customer with a non-zero khata balance');
     }
 
     if (customer.profileImage && customer.profileImage.public_id) {
         await deleteUploadedImage(customer.profileImage.public_id);
     }
 
-    await CustomerLedger.deleteMany({ customer: customer._id });
+    await AuditLog.create({
+        action: 'customer.delete',
+        entityType: 'Customer',
+        entityId: customer._id,
+        customer: customer._id,
+        before: {
+            name: customer.name,
+            phone: customer.phone,
+            customerNumber: customer.customerNumber,
+            khataBalance: customer.khataBalance
+        },
+        after: null,
+        reason: 'Customer deleted',
+        by: {
+            userType: req.user?.role || 'admin',
+            id: req.user?._id || null,
+            name: req.user?.name || 'Admin'
+        }
+    });
+
     await customer.deleteOne();
     res.status(200).json({ message: 'Customer deleted successfully' });
 });
@@ -456,28 +504,45 @@ const deleteMeasurementCategory = asyncHandler(async (req, res) => {
     });
 });
 
+// 8.2 GET CUSTOMER DUES (Admin or canDeliverOrder ONLY - No CNIC, PIN or measurements)
+const getCustomerDues = asyncHandler(async (req, res) => {
+    const customerId = req.params.id;
+    const { customer, rawOrders, orders, payments } = await loadAccountData(customerId);
+    const state = computeState({ customer, orders, payments });
+    const openOrders = getOpenOrders(state, rawOrders);
+
+    res.status(200).json({
+        customerId: customer._id,
+        name: customer.name,
+        account: {
+            khataBalance: state.khataBalance,
+            duesBalance: state.dues,
+            creditBalance: state.credit,
+            openingDue: state.openingDue
+        },
+        openOrders
+    });
+});
+
 // 9. GET FULL CUSTOMER PROFILE & METRIC INSIGHTS
 const getCustomerProfile = asyncHandler(async (req, res) => {
     const customerId = req.params.id;
-    const customer = await Customer.findById(customerId);
+    const { customer, rawOrders, orders, payments } = await loadAccountData(customerId);
+    const state = computeState({ customer, orders, payments });
+    const openOrders = getOpenOrders(state, rawOrders);
 
-    if (!customer) {
-        res.status(404);
-        throw new Error('Customer not found');
-    }
-
-    // Orders History
-    const orders = await Order.find({ customer: customerId }).sort({ bookingDate: -1 });
-
-    // Khata Ledger Entries
+    // Khata Ledger Entries (archived legacy ledger)
     const ledger = await CustomerLedger.find({ customer: customerId }).sort({ date: -1, createdAt: -1 });
 
     let totalSpent = 0;
     let activeOrdersCount = 0;
     let latestActiveStatus = '';
 
-    orders.forEach(o => {
-        totalSpent += (o.totalAmount || 0);
+    rawOrders.forEach((o) => {
+        if (o.orderStatus !== 'Cancelled') {
+            const net = o.netAmount != null ? Number(o.netAmount) : (Number(o.subtotal || 0) - Number(o.discountAmount || 0));
+            totalSpent += net;
+        }
         if (o.orderStatus !== 'Completed' && o.orderStatus !== 'Cancelled' && o.orderStatus !== 'Delivered') {
             activeOrdersCount++;
             if (!latestActiveStatus) {
@@ -486,20 +551,29 @@ const getCustomerProfile = asyncHandler(async (req, res) => {
         }
     });
 
-    // Find latest measurement modified date across all categories
     let latestMeasurementDate = null;
     if (customer.measurements && customer.measurements.length > 0) {
-        const dates = customer.measurements.map(m => new Date(m.lastUpdated).getTime()).filter(d => !isNaN(d));
+        const dates = customer.measurements.map((m) => new Date(m.lastUpdated).getTime()).filter((d) => !isNaN(d));
         if (dates.length > 0) {
             latestMeasurementDate = new Date(Math.max(...dates));
         }
     }
 
+    const account = {
+        khataBalance: state.khataBalance,
+        duesBalance: state.dues,
+        creditBalance: state.credit,
+        openingDue: state.openingDue
+    };
+
     const metricsData = {
-        totalOrders: orders.length,
-        totalOrdersCount: orders.length,
-        totalSpent,
-        khataBalance: customer.khataBalance || 0,
+        totalOrders: rawOrders.length,
+        totalOrdersCount: rawOrders.length,
+        totalSpent: round2(totalSpent),
+        khataBalance: state.khataBalance,
+        duesBalance: state.dues,
+        creditBalance: state.credit,
+        openingDue: state.openingDue,
         latestMeasurementDate,
         activeOrdersCount,
         latestOrderStatus: latestActiveStatus || 'No Active Orders',
@@ -508,89 +582,395 @@ const getCustomerProfile = asyncHandler(async (req, res) => {
 
     res.status(200).json({
         customer,
-        orders,
+        orders: rawOrders,
         ledger,
+        account,
+        openOrders,
         metrics: metricsData,
         stats: metricsData
     });
 });
 
-// 10. GET CUSTOMER KHATA STATEMENT & LEDGER
+// 10. GET CUSTOMER KHATA STATEMENT & LEDGER (Pure statement replay)
 const getCustomerLedger = asyncHandler(async (req, res) => {
     const customerId = req.params.id;
-    const customer = await Customer.findById(customerId).select('name customerNumber phone whatsapp address khataBalance');
+    const { customer, rawOrders, orders, payments } = await loadAccountData(customerId);
+    const state = computeState({ customer, orders, payments });
+    const stmt = buildStatement({ customer, orders, payments });
+    const openOrders = getOpenOrders(state, rawOrders);
 
-    if (!customer) {
-        res.status(404);
-        throw new Error('Customer not found');
+    const orderMap = new Map();
+    rawOrders.forEach((o) => orderMap.set(String(o._id), o));
+
+    const entries = stmt.entries.map((e) => {
+        const ord = e.orderId ? orderMap.get(e.orderId) : null;
+        const pay = payments.find((p) => p.date && new Date(p.date).getTime() === new Date(e.date).getTime() && Math.abs(p.amount - e.amount) < 0.01);
+        const orderNumber = ord ? ord.orderNumber : null;
+        const receiptNumber = pay ? pay.receiptNumber : null;
+        const method = pay ? pay.method : (e.type === 'delivery' ? 'Cash' : null);
+        const by = pay ? pay.createdBy?.name : (ord?.deliveredBy?.name || 'Admin');
+
+        let description = e.description;
+        if (!description) {
+            if (e.type === 'delivery') {
+                description = `Order #BT-${orderNumber || ''} delivered (bill Rs ${e.amount?.toLocaleString()})`;
+            } else if (e.type === 'receipt:order') {
+                description = `Payment received for #BT-${orderNumber || ''} (${receiptNumber || ''}, ${method || 'Cash'})`;
+            } else if (e.type === 'receipt:opening') {
+                description = `Payment received for legacy opening due (${receiptNumber || ''}, ${method || 'Cash'})`;
+            } else if (e.type === 'receipt:credit') {
+                description = `Payment retained as customer credit (${receiptNumber || ''}, ${method || 'Cash'})`;
+            } else if (e.type === 'credit_applied:order') {
+                description = `Credit applied to #BT-${orderNumber || ''}`;
+            } else if (e.type === 'credit_applied:opening') {
+                description = 'Credit applied to opening due';
+            } else if (e.type === 'credit_created:order') {
+                description = `Credit created from cancelled order #BT-${orderNumber || ''}`;
+            } else if (e.type.startsWith('refund')) {
+                description = `Refund issued (${method || 'Cash'})`;
+            } else {
+                description = `Transaction (${e.type})`;
+            }
+        }
+
+        const delta = round2(e.delta);
+        const balance = round2(e.balance);
+
+        return {
+            date: e.date,
+            createdAt: e.date,
+            type: e.type,
+            orderId: e.orderId,
+            orderNumber,
+            receiptNumber,
+            description,
+            amount: round2(e.amount),
+            method,
+            by,
+            delta,
+            debit: Math.max(delta, 0),
+            credit: Math.max(-delta, 0),
+            balance,
+            runningBalance: balance
+        };
+    });
+
+    const lastBalance = entries.length > 0 ? entries[entries.length - 1].balance : (customer.legacyBalance || 0);
+    if (Math.abs(lastBalance - (customer.khataBalance || 0)) > 0.01) {
+        console.warn(`Customer ${customerId} statement balance (${lastBalance}) disagrees with cached khataBalance (${customer.khataBalance})`);
     }
 
-    const ledgerEntries = await CustomerLedger.find({ customer: customerId })
-        .sort({ date: -1, createdAt: -1 });
+    const archivedLedger = await CustomerLedger.find({ customer: customerId }).sort({ date: -1, createdAt: -1 }).lean();
+    const voidedPayments = await Payment.find({ customer: customerId, status: 'voided' }).sort({ seq: -1 }).lean();
 
     res.status(200).json({
-        customer,
-        khataBalance: customer.khataBalance || 0,
-        entries: ledgerEntries
+        customer: {
+            _id: customer._id,
+            name: customer.name,
+            phone: customer.phone,
+            customerNumber: customer.customerNumber
+        },
+        account: {
+            khataBalance: state.khataBalance,
+            duesBalance: state.dues,
+            creditBalance: state.credit,
+            openingDue: state.openingDue
+        },
+        entries,
+        openOrders,
+        voidedPayments,
+        archivedLedger,
+        khataBalance: state.khataBalance
     });
 });
 
-// 11. MANUAL SETTLEMENT / RECORD PAYMENT / REFUND ON KHATA
+// 11. COUNTER SETTLEMENT (Oldest dues first, preferred order first, excess to credit)
 const settleCustomerKhata = asyncHandler(async (req, res) => {
     const customerId = req.params.id;
-    const { type, amount, description } = req.body;
+    const { amount, method = 'Cash', note = '', orderId = null, idempotencyKey } = req.body;
 
-    const numAmount = Number(amount);
-    if (!numAmount || numAmount <= 0) {
-        res.status(400);
-        throw new Error('Valid amount is required');
+    const numAmount = toMoney(amount, 'Settlement amount');
+    if (numAmount <= 0) {
+        throw httpError(400, 'Valid settlement amount greater than zero is required');
     }
 
-    const customer = await Customer.findById(customerId);
-    if (!customer) {
-        res.status(404);
-        throw new Error('Customer not found');
-    }
+    const result = await runInTransaction(async (session) => {
+        return withIdempotency(idempotencyKey, `customer:settle:${customerId}`, async () => {
+            const { customer, rawOrders, orders, payments } = await loadAccountData(customerId, session);
+            const state = computeState({ customer, orders, payments });
 
-    let currentBalance = Number(customer.khataBalance) || 0;
-    let newBalance = currentBalance;
-    let entryType = type || 'payment';
+            const { allocations, leftover } = allocateDues(numAmount, state, { preferOrderId: orderId });
+            const paymentEntries = [];
 
-    if (entryType === 'payment') {
-        newBalance = currentBalance - numAmount;
-    } else if (entryType === 'refund') {
-        newBalance = currentBalance + numAmount;
-    } else if (entryType === 'debit') {
-        newBalance = currentBalance + numAmount;
-    } else if (entryType === 'credit') {
-        newBalance = currentBalance - numAmount;
-    }
+            allocations.forEach((alloc) => {
+                paymentEntries.push({
+                    customer: customer._id,
+                    order: alloc.orderId || null,
+                    kind: 'receipt',
+                    applyTo: alloc.applyTo,
+                    amount: alloc.amount,
+                    method: method || 'Cash',
+                    source: 'settlement',
+                    note: note || (alloc.orderId ? `Settlement for order ${alloc.orderId}` : 'Settlement for opening balance')
+                });
+            });
 
-    const ledgerEntry = await CustomerLedger.create({
-        customer: customerId,
-        type: entryType,
-        amount: numAmount,
-        runningBalance: newBalance,
-        description: description || (entryType === 'payment' ? 'Cash payment received on counter' : 'Refund / Khata adjustment')
+            if (leftover > 0) {
+                paymentEntries.push({
+                    customer: customer._id,
+                    order: null,
+                    kind: 'receipt',
+                    applyTo: 'credit',
+                    amount: leftover,
+                    method: method || 'Cash',
+                    source: 'settlement',
+                    note: note ? `${note} (overpayment to credit)` : 'Overpayment retained as customer credit'
+                });
+            }
+
+            await createPayments(paymentEntries, { user: req.user }, session);
+            const newAccount = await recalculateCustomer(customerId, session);
+            const openOrders = getOpenOrders(newAccount, rawOrders);
+
+            return {
+                message: 'Khata settled successfully',
+                allocations,
+                leftoverToCredit: leftover,
+                account: {
+                    khataBalance: newAccount.khataBalance,
+                    duesBalance: newAccount.dues,
+                    creditBalance: newAccount.credit,
+                    openingDue: newAccount.openingDue
+                },
+                openOrders,
+                khataBalance: newAccount.khataBalance
+            };
+        }, session);
     });
 
-    customer.khataBalance = newBalance;
-    await customer.save();
-
-    res.status(200).json({
-        message: 'Khata updated successfully',
-        khataBalance: newBalance,
-        entry: ledgerEntry
-    });
+    res.status(200).json(result);
 });
 
-// 12. QUICK LOOKUP KHATA BALANCE BY PHONE OR ID
+// 11.1 APPLY CREDIT (Non-cash: credit pool -> order or opening due)
+const applyCustomerCredit = asyncHandler(async (req, res) => {
+    const customerId = req.params.id;
+    const { target, amount, idempotencyKey } = req.body;
+
+    const numAmount = toMoney(amount, 'Credit amount');
+    if (numAmount <= 0) {
+        throw httpError(400, 'Amount must be greater than zero');
+    }
+    if (!target) {
+        throw httpError(400, 'Target ("opening" or orderId) is required');
+    }
+
+    const result = await runInTransaction(async (session) => {
+        return withIdempotency(idempotencyKey, `customer:apply-credit:${customerId}`, async () => {
+            const { customer, rawOrders, orders, payments } = await loadAccountData(customerId, session);
+            const state = computeState({ customer, orders, payments });
+
+            if (numAmount > state.credit) {
+                throw httpError(400, `Amount (Rs ${numAmount}) exceeds available credit (Rs ${state.credit})`);
+            }
+
+            let paymentDoc;
+            if (target === 'opening') {
+                if (numAmount > state.openingDue) {
+                    throw httpError(400, `Amount exceeds opening due of Rs ${state.openingDue}`);
+                }
+                paymentDoc = {
+                    customer: customer._id,
+                    order: null,
+                    kind: 'credit_applied',
+                    applyTo: 'opening',
+                    amount: numAmount,
+                    method: 'Credit',
+                    source: 'credit',
+                    note: 'Applied credit to opening due'
+                };
+            } else {
+                const targetOrder = state.orders.find((o) => o.orderId === String(target));
+                if (!targetOrder || !targetOrder.delivered) {
+                    throw httpError(400, 'Target order not found or not delivered yet');
+                }
+                if (numAmount > targetOrder.balanceAmount) {
+                    throw httpError(400, `Amount exceeds order balance of Rs ${targetOrder.balanceAmount}`);
+                }
+                paymentDoc = {
+                    customer: customer._id,
+                    order: targetOrder.orderId,
+                    kind: 'credit_applied',
+                    applyTo: 'order',
+                    amount: numAmount,
+                    method: 'Credit',
+                    source: 'credit',
+                    note: `Applied credit to order balance`
+                };
+            }
+
+            await createPayments([paymentDoc], { user: req.user }, session);
+            const newAccount = await recalculateCustomer(customerId, session);
+            assertAccountSane(newAccount);
+
+            return {
+                message: 'Credit applied successfully',
+                account: {
+                    khataBalance: newAccount.khataBalance,
+                    duesBalance: newAccount.dues,
+                    creditBalance: newAccount.credit,
+                    openingDue: newAccount.openingDue
+                },
+                openOrders: getOpenOrders(newAccount, rawOrders)
+            };
+        }, session);
+    });
+
+    res.status(200).json(result);
+});
+
+// 11.2 REFUND CREDIT (Cash out from customer credit pool)
+const refundCustomerCredit = asyncHandler(async (req, res) => {
+    const customerId = req.params.id;
+    const { amount, method = 'Cash', note = '', idempotencyKey } = req.body;
+
+    const numAmount = toMoney(amount, 'Refund amount');
+    if (numAmount <= 0) {
+        throw httpError(400, 'Refund amount must be greater than zero');
+    }
+
+    const result = await runInTransaction(async (session) => {
+        return withIdempotency(idempotencyKey, `customer:refund-credit:${customerId}`, async () => {
+            const { customer, rawOrders, orders, payments } = await loadAccountData(customerId, session);
+            const state = computeState({ customer, orders, payments });
+
+            if (numAmount > state.credit) {
+                throw httpError(400, `Refund amount (Rs ${numAmount}) exceeds available credit (Rs ${state.credit})`);
+            }
+
+            const paymentDoc = {
+                customer: customer._id,
+                order: null,
+                kind: 'refund',
+                applyTo: 'credit',
+                amount: numAmount,
+                method: method || 'Cash',
+                source: 'refund',
+                note: note || 'Refund from customer credit balance'
+            };
+
+            await createPayments([paymentDoc], { user: req.user }, session);
+            const newAccount = await recalculateCustomer(customerId, session);
+            assertAccountSane(newAccount);
+
+            await AuditLog.create(
+                [
+                    {
+                        action: 'customer.refund_credit',
+                        entityType: 'Customer',
+                        entityId: customer._id,
+                        customer: customer._id,
+                        before: { credit: state.credit },
+                        after: { credit: newAccount.credit },
+                        reason: note || 'Credit refund',
+                        by: {
+                            userType: req.user?.role || 'admin',
+                            id: req.user?._id || null,
+                            name: req.user?.name || 'Admin'
+                        }
+                    }
+                ],
+                { session }
+            );
+
+            return {
+                message: 'Credit refunded successfully',
+                account: {
+                    khataBalance: newAccount.khataBalance,
+                    duesBalance: newAccount.dues,
+                    creditBalance: newAccount.credit,
+                    openingDue: newAccount.openingDue
+                },
+                openOrders: getOpenOrders(newAccount, rawOrders)
+            };
+        }, session);
+    });
+
+    res.status(200).json(result);
+});
+
+// 11.3 UPDATE LEGACY BALANCE (Admin only: fix old wrong opening balance)
+const updateLegacyBalance = asyncHandler(async (req, res) => {
+    const customerId = req.params.id;
+    const { value, reason } = req.body;
+
+    const cleanReason = String(reason || '').trim();
+    if (cleanReason.length < 3 || cleanReason.length > 300) {
+        throw httpError(400, 'A reason between 3 and 300 characters is required to update legacy balance');
+    }
+
+    const numVal = round2(Number(value) || 0);
+
+    const result = await runInTransaction(async (session) => {
+        const customer = await Customer.findById(customerId).session(session);
+        if (!customer) {
+            throw httpError(404, 'Customer not found');
+        }
+
+        const before = {
+            legacyBalance: customer.legacyBalance || 0,
+            khataBalance: customer.khataBalance || 0
+        };
+
+        customer.legacyBalance = numVal;
+        await customer.save({ session });
+
+        const newState = await recalculateCustomer(customerId, session);
+
+        await AuditLog.create(
+            [
+                {
+                    action: 'customer.legacyBalance.set',
+                    entityType: 'Customer',
+                    entityId: customer._id,
+                    customer: customer._id,
+                    before,
+                    after: {
+                        legacyBalance: numVal,
+                        khataBalance: newState.khataBalance
+                    },
+                    reason: cleanReason,
+                    by: {
+                        userType: req.user?.role || 'admin',
+                        id: req.user?._id || null,
+                        name: req.user?.name || 'Admin'
+                    }
+                }
+            ],
+            { session }
+        );
+
+        return {
+            message: 'Legacy opening balance updated successfully',
+            legacyBalance: numVal,
+            account: {
+                khataBalance: newState.khataBalance,
+                duesBalance: newState.dues,
+                creditBalance: newState.credit,
+                openingDue: newState.openingDue
+            }
+        };
+    });
+
+    res.status(200).json(result);
+});
+
+// 12. QUICK LOOKUP KHATA BALANCE BY PHONE OR ID (Admin only)
 const getCustomerKhataBalance = asyncHandler(async (req, res) => {
     const { identifier } = req.params;
     let customer;
 
     if (identifier.match(/^[0-9a-fA-F]{24}$/)) {
-        customer = await Customer.findById(identifier).select('name customerNumber phone khataBalance');
+        customer = await Customer.findById(identifier).select('name customerNumber phone khataBalance duesBalance creditBalance legacyBalance');
     } else {
         const cleanPhone = String(identifier).trim();
         const digitsOnly = cleanPhone.replace(/\D/g, '');
@@ -605,12 +985,11 @@ const getCustomerKhataBalance = asyncHandler(async (req, res) => {
                 { phone: withoutZero },
                 ...(isNaN(numVal) ? [] : [{ phone: numVal }])
             ]
-        }).select('name customerNumber phone khataBalance');
+        }).select('name customerNumber phone khataBalance duesBalance creditBalance legacyBalance');
     }
 
     if (!customer) {
-        res.status(404);
-        throw new Error('Customer not found');
+        throw httpError(404, 'Customer not found');
     }
 
     res.status(200).json({
@@ -618,7 +997,10 @@ const getCustomerKhataBalance = asyncHandler(async (req, res) => {
         customerNumber: customer.customerNumber,
         name: customer.name,
         phone: customer.phone,
-        khataBalance: customer.khataBalance || 0
+        khataBalance: customer.khataBalance || 0,
+        duesBalance: customer.duesBalance || 0,
+        creditBalance: customer.creditBalance || 0,
+        openingDue: Math.max(0, customer.legacyBalance || 0)
     });
 });
 
@@ -632,8 +1014,12 @@ module.exports = {
     searchCustomerByPhone, 
     updateMeasurements,
     deleteMeasurementCategory,
+    getCustomerDues,
     getCustomerProfile,
     getCustomerLedger,
     settleCustomerKhata,
+    applyCustomerCredit,
+    refundCustomerCredit,
+    updateLegacyBalance,
     getCustomerKhataBalance
 };

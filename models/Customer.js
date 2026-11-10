@@ -73,10 +73,27 @@ const customerSchema = new mongoose.Schema({
         otherPreferences: { type: String, default: '' }, // Custom user defined preference
         tags: [{ type: String }] // Selected preference tags
     },
+    // Opening balance carried from the old system (Positive = owes shop, Negative = credit)
+    legacyBalance: {
+        type: Number,
+        default: 0
+    },
     // Running Khata Balance (Positive = Customer owes shop, Negative = Shop owes customer)
     khataBalance: {
         type: Number,
         default: 0
+    },
+    duesBalance: {
+        type: Number,
+        default: 0
+    },
+    creditBalance: {
+        type: Number,
+        default: 0
+    },
+    migratedPhase1: {
+        type: Boolean,
+        default: false
     }
 }, { timestamps: true });
 // PIN check karne ka function (Customer Login ke waqt kaam aayega)

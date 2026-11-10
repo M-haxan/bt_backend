@@ -46,6 +46,8 @@ app.use('/api/tailoring-services', require('./routes/tailoringServiceRoutes'));
 app.use('/api/auth', require('./routes/authRoutes'));
 // Order routes
 app.use('/api/orders', require('./routes/orderRoutes'));
+// Payment routes
+app.use('/api/payments', require('./routes/paymentRoutes'));
 app.get('/', (req, res) => {
     res.send('Balouch Tailors API is running successfully...');
 });
@@ -62,16 +64,20 @@ app.use('/api/settings', require('./routes/shopSettingRoutes'));
 // Error handler (after routes)
 app.use(errorHandler);
 
-// Start server after DB connection
-const PORT = process.env.PORT || 3000;
+// Start server after DB connection when run directly
+if (require.main === module) {
+    const PORT = process.env.PORT || 3000;
 
-connectDB()
-    .then(() => {
-        app.listen(PORT, () => {
-            console.log(`Server is running on port ${PORT}`);
+    connectDB()
+        .then(() => {
+            app.listen(PORT, () => {
+                console.log(`Server is running on port ${PORT}`);
+            });
+        })
+        .catch((err) => {
+            console.error('Failed to start server:', err);
+            process.exit(1);
         });
-    })
-    .catch((err) => {
-        console.error('Failed to start server:', err);
-        process.exit(1);
-    });
+}
+
+module.exports = app;

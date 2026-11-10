@@ -87,11 +87,22 @@ const orderSchema = new mongoose.Schema({
     subtotal: { type: Number, default: 0 },
     discountPercent: { type: Number, default: 0 },
     discountAmount: { type: Number, default: 0 },
+    netAmount: { type: Number },
     totalAmount: { type: Number },
-    advancePaid: { type: Number },
-    balanceAmount: { type: Number },
+    advancePaid: { type: Number, default: 0 },
+    paidAmount: { type: Number, default: 0 },
+    balanceAmount: { type: Number, default: 0 },
     bookingDate: { type: Date, default: Date.now },
     deliveryDate: { type: Date },
+    deliveredAt: { type: Date, default: null },
+    cancelledAt: { type: Date, default: null },
+    cancelledBy: {
+        userType: { type: String, enum: ['admin', 'worker'] },
+        workerId: { type: mongoose.Schema.Types.ObjectId, ref: 'Worker', default: null },
+        name: { type: String }
+    },
+    cancelReason: { type: String, default: '' },
+    migratedPhase1: { type: Boolean, default: false },
     orderStatus: { 
         type: String, 
         enum: ['Pending', 'In Progress', 'Completed', 'Delivered', 'Cancelled'], 
@@ -110,6 +121,10 @@ const orderSchema = new mongoose.Schema({
             enum: ['none', 'added_due', 'deducted_advance'], 
             default: 'none' 
         },
+        amount: { type: Number, default: 0 }
+    },
+    legacyKhataAdjusted: {
+        type: { type: String },
         amount: { type: Number, default: 0 }
     },
     createdBy: {

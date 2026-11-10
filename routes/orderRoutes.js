@@ -8,7 +8,11 @@ const {
     deleteOrder,
     trackOrderPublic,
     updateOrderStatus,
-    deliverOrder
+    deliverOrder,
+    addOrderPayment,
+    getOrderPayments,
+    cancelOrder,
+    refundCancelledOrder
 } = require('../controllers/orderController');
 const { trackLimiter } = require('../middleware/rateLimiters');
 
@@ -25,6 +29,17 @@ router.put('/:id/status', protect, adminOnly, updateOrderStatus);
 
 // Deliver: admin, or worker with delivery permission
 router.put('/:id/deliver', protect, requirePermission('canDeliverOrder'), deliverOrder);
+
+// Cancel order: admin only
+router.put('/:id/cancel', protect, adminOnly, cancelOrder);
+
+// Refund on already cancelled order: admin only
+router.post('/:id/refund', protect, adminOnly, refundCancelledOrder);
+
+// Order payments: read and add advance payments (admin, or worker with booking or delivery permission)
+router.route('/:id/payments')
+    .get(protect, requirePermission('canCreateOrder', 'canDeliverOrder'), getOrderPayments)
+    .post(protect, requirePermission('canCreateOrder', 'canDeliverOrder'), addOrderPayment);
 
 router.route('/')
     // Book order: admin, or worker with booking permission

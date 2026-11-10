@@ -2,11 +2,23 @@ const mongoose = require('mongoose');
 const Order = require('../models/Order');
 const Customer = require('../models/Customer');
 const CustomerLedger = require('../models/CustomerLedger');
+const Payment = require('../models/Payment');
+const AuditLog = require('../models/AuditLog');
+const WorkerLedger = require('../models/WorkerLedger');
 const TailoringService = require('../models/TailoringService');
 const catchAsync = require('../middleware/asyncHandler');
 const httpError = require('../utils/httpError');
 const escapeRegex = require('../utils/escapeRegex');
 const { customerFieldsFor } = require('../utils/customerFields');
+const { runInTransaction } = require('../utils/withTransaction');
+const { computeState, allocateDues } = require('../services/accountingCore');
+const {
+    recalculateCustomer,
+    createPayments,
+    getOpenOrders,
+    withIdempotency,
+    loadAccountData
+} = require('../services/accountingService');
 const {
     WORKERS_CAN_SET_CUSTOM_PRICES,
     MAX_SUITS_PER_ORDER,
@@ -62,7 +74,7 @@ const mapUploadedImages = (req, suitCount, positionalFallback) => {
     return map;
 };
 
-// 1. CREATE - Naya Order Create Karna
+// 1. CREATE - Naya Order Create Karna (Phase 1: Pure order bill, no khata merging)
 const createOrder = catchAsync(async (req, res) => {
     const isAdmin = req.user.role === 'admin';
     const canCustomize = isAdmin || WORKERS_CAN_SET_CUSTOM_PRICES;
@@ -70,7 +82,6 @@ const createOrder = catchAsync(async (req, res) => {
     const { customer } = req.body;
     const rawSuits = parseJsonField(req.body.suits);
     const rawAlterations = parseJsonField(req.body.alterations);
-    const requestedAdjustment = parseJsonField(req.body.previousKhataAdjusted, {}) || {};
 
     if (!mongoose.isValidObjectId(customer)) {
         throw httpError(400, 'A valid customer is required');
@@ -99,86 +110,115 @@ const createOrder = catchAsync(async (req, res) => {
     const catalogue = buildCatalogue(await TailoringService.find({ isActive: { $ne: false } }).lean());
     const imageBySuit = mapUploadedImages(req, rawSuits.length, true);
 
-    const lastOrder = await Order.findOne().sort({ orderNumber: -1 });
-    const nextOrderNumber = lastOrder && lastOrder.orderNumber ? lastOrder.orderNumber + 1 : 1;
-
-    // Only whitelisted fields are copied from the request (see cleanSuit)
-    const suits = rawSuits.map((raw, index) => ({
-        ...cleanSuit(raw, { customerId: customer, catalogue, canCustomize }),
-        suitNumber: `BT-${nextOrderNumber}-${index + 1}`,
-        ...(imageBySuit.has(index) ? { fabricImage: imageBySuit.get(index) } : {})
-    }));
     const alterations = cleanAlterations(rawAlterations, customer);
 
-    // All money fields are calculated here
-    const { subtotal, discountAmount, discountedSubtotal } = calculateSubtotals({ suits, alterations, discountPercent });
+    // Prepare suits without numbers first
+    const baseSuits = rawSuits.map((raw, index) => ({
+        ...cleanSuit(raw, { customerId: customer, catalogue, canCustomize }),
+        ...(imageBySuit.has(index) ? { fabricImage: imageBySuit.get(index) } : {})
+    }));
+
+    // Calculate subtotal, discount, netAmount (= bill)
+    const { subtotal, discountAmount, discountedSubtotal } = calculateSubtotals({
+        suits: baseSuits,
+        alterations,
+        discountPercent
+    });
     if (subtotal <= 0) {
         throw httpError(400, 'Order total cannot be zero');
     }
 
-    const previousKhataAdjusted = resolveNewAdjustment(requestedAdjustment.type, customerDoc.khataBalance, discountedSubtotal);
-    const totalAmount = applyAdjustment(discountedSubtotal, previousKhataAdjusted);
+    const netAmount = discountedSubtotal;
+    const totalAmount = netAmount;
 
     const advancePaid = toMoney(req.body.advancePaid, 'Advance');
-    if (advancePaid > totalAmount) {
-        throw httpError(400, 'Advance cannot be more than the total amount');
+    if (advancePaid > netAmount) {
+        throw httpError(400, 'Advance cannot be more than the total order bill');
     }
 
-    const newOrder = new Order({
-        orderNumber: nextOrderNumber,
-        customer,
-        suits,
-        alterations,
-        subtotal,
-        discountPercent,
-        discountAmount,
-        totalAmount,
-        advancePaid,
-        balanceAmount: round2(totalAmount - advancePaid),
-        deliveryDate: parseDate(req.body.deliveryDate, 'Delivery date'),
-        bookingDate: parseDate(req.body.bookingDate, 'Booking date') || Date.now(),
-        previousKhataAdjusted,
-        createdBy: actorFrom(req.user) // from the login token, not from the request body
-    });
+    const paymentMethod = toText(req.body.paymentMethod, 30) || 'Cash';
+    const bookingDate = parseDate(req.body.bookingDate, 'Booking date') || new Date();
+    const deliveryDate = parseDate(req.body.deliveryDate, 'Delivery date');
 
-    const savedOrder = await newOrder.save();
+    let savedOrder;
+    let attempts = 0;
+    const maxAttempts = 3;
 
-    // 🌟 If Previous Khata was adjusted on this order, record in Customer Ledger 🌟
-    if (previousKhataAdjusted.amount > 0) {
-        const adjAmount = previousKhataAdjusted.amount;
-        const currentBal = Number(customerDoc.khataBalance) || 0;
-        let newBal = currentBal;
+    while (attempts < maxAttempts) {
+        try {
+            attempts++;
+            savedOrder = await runInTransaction(async (session) => {
+                return withIdempotency(req.body.idempotencyKey, `order:create:${customer}`, async () => {
+                    const lastOrder = await Order.findOne().sort({ orderNumber: -1 }).session(session);
+                    const nextOrderNumber = lastOrder && lastOrder.orderNumber ? lastOrder.orderNumber + 1 : 1;
 
-        if (previousKhataAdjusted.type === 'deducted_advance') {
-            // Customer's stored advance (-ve) was consumed in this order
-            newBal = currentBal + adjAmount;
-            await CustomerLedger.create({
-                customer,
-                type: 'adjustment',
-                amount: adjAmount,
-                runningBalance: newBal,
-                description: `Advance balance adjusted into new Order #BT-${nextOrderNumber}`,
-                orderId: savedOrder._id,
-                orderNumber: nextOrderNumber
+                    const numberedSuits = baseSuits.map((s, idx) => ({
+                        ...s,
+                        suitNumber: `BT-${nextOrderNumber}-${idx + 1}`
+                    }));
+
+                    const newOrder = new Order({
+                        orderNumber: nextOrderNumber,
+                        customer,
+                        suits: numberedSuits,
+                        alterations,
+                        subtotal,
+                        discountPercent,
+                        discountAmount,
+                        netAmount,
+                        totalAmount,
+                        advancePaid,
+                        paidAmount: 0,
+                        balanceAmount: netAmount,
+                        deliveryDate,
+                        bookingDate,
+                        previousKhataAdjusted: { type: 'none', amount: 0 },
+                        migratedPhase1: true,
+                        createdBy: actorFrom(req.user)
+                    });
+
+                    const created = await newOrder.save({ session });
+
+                    if (advancePaid > 0) {
+                        await createPayments(
+                            [
+                                {
+                                    customer,
+                                    order: created._id,
+                                    kind: 'receipt',
+                                    applyTo: 'order',
+                                    amount: advancePaid,
+                                    method: paymentMethod,
+                                    source: 'booking',
+                                    date: bookingDate,
+                                    note: `Advance paid at booking for order #BT-${nextOrderNumber}`
+                                }
+                            ],
+                            { user: req.user },
+                            session
+                        );
+                    }
+
+                    await recalculateCustomer(customer, session);
+
+                    return created;
+                }, session);
             });
-        } else if (previousKhataAdjusted.type === 'added_due') {
-            // Previous udhar (+ve) added into invoice
-            await CustomerLedger.create({
-                customer,
-                type: 'adjustment',
-                amount: adjAmount,
-                runningBalance: currentBal,
-                description: `Previous due included in Order #BT-${nextOrderNumber} invoice`,
-                orderId: savedOrder._id,
-                orderNumber: nextOrderNumber
-            });
+            break;
+        } catch (err) {
+            if (err.code === 11000 && attempts < maxAttempts) {
+                continue;
+            }
+            throw err;
         }
-
-        customerDoc.khataBalance = newBal;
-        await customerDoc.save();
     }
 
-    res.status(201).json(savedOrder);
+    const populatedOrder = await Order.findById(savedOrder._id)
+        .populate('customer', customerFieldsFor(req.user))
+        .populate('suits.wearer', customerFieldsFor(req.user))
+        .populate('alterations.wearer', customerFieldsFor(req.user));
+
+    res.status(201).json(populatedOrder);
 });
 
 // 2. READ - Sab Orders Dekhna (Supports DB Pagination, Search, and Status Filter)
@@ -248,49 +288,59 @@ const getAllOrders = catchAsync(async (req, res) => {
         Order.countDocuments({})
     ]);
 
-    // High-performance DB-level Financial Aggregations for Payments Ledger
-    const startOfToday = new Date();
-    startOfToday.setHours(0, 0, 0, 0);
-    const endOfToday = new Date();
-    endOfToday.setHours(23, 59, 59, 999);
+    // Financial Aggregations (Asia/Karachi UTC+5 time zone)
+    const now = new Date();
+    const karachiMs = now.getTime() + (5 * 60 * 60 * 1000);
+    const kDate = new Date(karachiMs);
+    const ky = kDate.getUTCFullYear();
+    const km = kDate.getUTCMonth();
+    const kd = kDate.getUTCDate();
+    const startOfToday = new Date(Date.UTC(ky, km, kd, 0, 0, 0) - (5 * 60 * 60 * 1000));
+    const endOfToday = new Date(Date.UTC(ky, km, kd, 23, 59, 59, 999) - (5 * 60 * 60 * 1000));
 
     const [
         todayAdvanceResult, 
         todayDeliveryResult,
+        todaySettlementResult,
         receivablesResult,
         partialResult,
         fullyPaidCount,
         unpaidCount
     ] = await Promise.all([
-        // 1. Advance Cash collected at counter today
-        Order.aggregate([
-            { $match: { createdAt: { $gte: startOfToday, $lte: endOfToday }, advancePaid: { $gt: 0 } } },
-            { $group: { _id: null, total: { $sum: '$advancePaid' } } }
+        // 1. Advance Cash collected at counter today (from Payment receipts)
+        Payment.aggregate([
+            { $match: { status: 'active', kind: 'receipt', source: { $in: ['booking', 'advance'] }, date: { $gte: startOfToday, $lte: endOfToday } } },
+            { $group: { _id: null, total: { $sum: '$amount' } } }
         ]),
-        // 2. Delivery Cash collected at counter today
-        Order.aggregate([
-            { $match: { 'receivedAtDelivery.date': { $gte: startOfToday, $lte: endOfToday }, 'receivedAtDelivery.amount': { $gt: 0 } } },
-            { $group: { _id: null, total: { $sum: '$receivedAtDelivery.amount' } } }
+        // 2. Delivery Cash collected at counter today (from Payment receipts)
+        Payment.aggregate([
+            { $match: { status: 'active', kind: 'receipt', source: 'delivery', date: { $gte: startOfToday, $lte: endOfToday } } },
+            { $group: { _id: null, total: { $sum: '$amount' } } }
         ]),
-        // 3. Total Outstanding Receivables in shop
-        Order.aggregate([
-            { $match: { balanceAmount: { $gt: 0 } } },
-            { $group: { _id: null, total: { $sum: '$balanceAmount' } } }
+        // 2b. Settlement Cash collected at counter today
+        Payment.aggregate([
+            { $match: { status: 'active', kind: 'receipt', source: 'settlement', date: { $gte: startOfToday, $lte: endOfToday } } },
+            { $group: { _id: null, total: { $sum: '$amount' } } }
         ]),
-        // 4. Partially paid orders
+        // 3. Total Outstanding Receivables in shop (from Customer duesBalance)
+        Customer.aggregate([
+            { $group: { _id: null, total: { $sum: '$duesBalance' } } }
+        ]),
+        // 4. Partially paid orders (excluding cancelled)
         Order.aggregate([
-            { $match: { balanceAmount: { $gt: 0 }, advancePaid: { $gt: 0 } } },
+            { $match: { orderStatus: { $ne: 'Cancelled' }, balanceAmount: { $gt: 0 }, paidAmount: { $gt: 0 } } },
             { $group: { _id: null, count: { $sum: 1 }, balance: { $sum: '$balanceAmount' } } }
         ]),
-        // 5. Fully paid orders
-        Order.countDocuments({ balanceAmount: 0 }),
-        // 6. Completely unpaid orders
-        Order.countDocuments({ advancePaid: 0, balanceAmount: { $gt: 0 } })
+        // 5. Fully paid orders (excluding cancelled)
+        Order.countDocuments({ orderStatus: { $ne: 'Cancelled' }, balanceAmount: 0 }),
+        // 6. Completely unpaid orders (excluding cancelled)
+        Order.countDocuments({ orderStatus: { $ne: 'Cancelled' }, paidAmount: 0, balanceAmount: { $gt: 0 } })
     ]);
 
     const todayAdvance = todayAdvanceResult[0]?.total || 0;
     const todayDeliveryCash = todayDeliveryResult[0]?.total || 0;
-    const todayCashCollected = todayAdvance + todayDeliveryCash;
+    const todaySettlementCash = todaySettlementResult[0]?.total || 0;
+    const todayCashCollected = todayAdvance + todayDeliveryCash + todaySettlementCash;
     const totalOutstandingBalance = receivablesResult[0]?.total || 0;
     const partialPaidCount = partialResult[0]?.count || 0;
     const partialPaidBalance = partialResult[0]?.balance || 0;
@@ -299,6 +349,7 @@ const getAllOrders = catchAsync(async (req, res) => {
         todayCashCollected,
         todayAdvance,
         todayDeliveryCash,
+        todaySettlementCash,
         totalOutstandingBalance,
         partialPaidCount,
         partialPaidBalance,
@@ -473,43 +524,49 @@ const updateOrder = catchAsync(async (req, res) => {
         throw httpError(400, 'Order total cannot be zero');
     }
 
-    // The khata adjustment chosen when the order was booked stays fixed
-    const stored = order.previousKhataAdjusted || {};
-    const adjustment = { type: stored.type || 'none', amount: Number(stored.amount) || 0 };
-    const totalAmount = applyAdjustment(discountedSubtotal, adjustment);
+    if (order.netAmount == null && !order.migratedPhase1) {
+        throw httpError(409, 'Run the Phase 1 migration first');
+    }
 
-    const advancePaid = req.body.advancePaid !== undefined
-        ? toMoney(req.body.advancePaid, 'Advance')
-        : (Number(order.advancePaid) || 0);
-    if (advancePaid > totalAmount) {
-        throw httpError(400, 'Advance cannot be more than the total amount');
+    const netAmount = discountedSubtotal;
+    if (netAmount < (Number(order.paidAmount) || 0)) {
+        throw httpError(400, 'Order total cannot be lower than the amount already received. Refund first.');
     }
 
     order.subtotal = subtotal;
     order.discountPercent = discountPercent;
     order.discountAmount = discountAmount;
-    order.totalAmount = totalAmount;
-    order.advancePaid = advancePaid;
-    order.balanceAmount = round2(totalAmount - advancePaid);
+    order.netAmount = netAmount;
+    order.totalAmount = netAmount;
+    // advancePaid in body is ignored: payments are records
 
     const deliveryDate = parseDate(req.body.deliveryDate, 'Delivery date');
     if (deliveryDate) order.deliveryDate = deliveryDate;
     const bookingDate = parseDate(req.body.bookingDate, 'Booking date');
     if (bookingDate) order.bookingDate = bookingDate;
 
-    // ---- Status: only admin, and never "Delivered" (that goes through the delivery screen) ----
+    // ---- Status: only admin, and never "Delivered" or "Cancelled" here ----
     const { orderStatus } = req.body;
     if (orderStatus && orderStatus !== order.orderStatus) {
         if (!isAdmin) {
             throw httpError(403, 'Only admin can change the order status');
         }
-        if (!['Pending', 'In Progress', 'Completed', 'Cancelled'].includes(orderStatus)) {
-            throw httpError(400, 'Invalid order status. "Delivered" can only be set from the delivery screen.');
+        if (orderStatus === 'Delivered') {
+            throw httpError(400, 'Delivered status must be set via /api/orders/:id/deliver');
+        }
+        if (orderStatus === 'Cancelled') {
+            throw httpError(400, 'Order cancellation must be performed via /api/orders/:id/cancel');
+        }
+        if (!['Pending', 'In Progress', 'Completed'].includes(orderStatus)) {
+            throw httpError(400, 'Invalid order status');
         }
         order.orderStatus = orderStatus;
     }
 
-    await order.save();
+    await runInTransaction(async (session) => {
+        await order.save({ session });
+        await recalculateCustomer(order.customer, session);
+    });
 
     // Remove replaced photos from Cloudinary (best effort: a failure here must not break the save)
     for (const publicId of replacedImageIds) {
@@ -524,17 +581,93 @@ const updateOrder = catchAsync(async (req, res) => {
     res.status(200).json(order);
 });
 
-// 5. DELETE - Order Delete Karna (With Cloudinary Cleanup)
-const deleteOrder = catchAsync(async (req, res) => {
-    // findByIdAndDelete ki jagah findById kiya hai taake images ka data mil sake
-    const order = await Order.findById(req.params.id); 
-    
-    if (!order) {
-        res.status(404);
-        throw new Error('Order not found');
+// 4.1 ADD ORDER PAYMENT (Advance payment on an open order)
+const addOrderPayment = catchAsync(async (req, res) => {
+    const { id } = req.params;
+    const { amount, method = 'Cash', note = '', idempotencyKey } = req.body;
+
+    const numAmount = toMoney(amount, 'Payment amount');
+    if (numAmount <= 0) {
+        throw httpError(400, 'Payment amount must be greater than zero');
     }
 
-    // 🧹 Order delete karne se pehle uski saari fabric images Cloudinary se delete karo
+    const result = await runInTransaction(async (session) => {
+        return withIdempotency(idempotencyKey, `order:payment:${id}`, async () => {
+            const order = await Order.findById(id).session(session);
+            if (!order) {
+                throw httpError(404, 'Order not found');
+            }
+
+            if (order.orderStatus === 'Delivered' || order.orderStatus === 'Cancelled') {
+                throw httpError(400, `Cannot add payment to a ${order.orderStatus} order`);
+            }
+
+            if (numAmount > order.balanceAmount) {
+                throw httpError(400, `Amount (Rs ${numAmount}) exceeds order balance of Rs ${order.balanceAmount}`);
+            }
+
+            const paymentDocs = await createPayments(
+                [
+                    {
+                        customer: order.customer,
+                        order: order._id,
+                        kind: 'receipt',
+                        applyTo: 'order',
+                        amount: numAmount,
+                        method: method || 'Cash',
+                        source: 'advance',
+                        note: note || `Advance payment for order #BT-${order.orderNumber}`
+                    }
+                ],
+                { user: req.user },
+                session
+            );
+
+            const account = await recalculateCustomer(order.customer, session);
+            const updatedOrder = await Order.findById(order._id)
+                .populate('customer', customerFieldsFor(req.user))
+                .session(session);
+
+            return {
+                payment: paymentDocs[0],
+                order: updatedOrder,
+                account
+            };
+        }, session);
+    });
+
+    res.status(201).json(result);
+});
+
+// 4.2 GET ORDER PAYMENTS (All payments for an order including voided)
+const getOrderPayments = catchAsync(async (req, res) => {
+    const { id } = req.params;
+    const payments = await Payment.find({ order: id }).sort({ seq: -1 }).lean();
+    res.status(200).json(payments);
+});
+
+// 5. DELETE - Order Delete Karna (Business rule 8: only if no payments, not delivered, no wages)
+const deleteOrder = catchAsync(async (req, res) => {
+    const order = await Order.findById(req.params.id);
+    if (!order) {
+        throw httpError(404, 'Order not found');
+    }
+
+    if (order.orderStatus === 'Delivered') {
+        throw httpError(400, 'Cannot delete a delivered order. Cancel is also not allowed for delivered orders.');
+    }
+
+    const paymentsCount = await Payment.countDocuments({ order: order._id });
+    if (paymentsCount > 0) {
+        throw httpError(400, 'Cannot delete this order because it has payments recorded. Cancel this order instead.');
+    }
+
+    const wageCount = await WorkerLedger.countDocuments({ orderId: order._id });
+    if (wageCount > 0) {
+        throw httpError(400, 'Cannot delete this order because it has worker wage entries. Cancel this order instead.');
+    }
+
+    // Delete fabric images from Cloudinary
     if (order.suits && order.suits.length > 0) {
         for (let suit of order.suits) {
             if (suit.fabricImage && suit.fabricImage.publicId) {
@@ -542,9 +675,29 @@ const deleteOrder = catchAsync(async (req, res) => {
             }
         }
     }
-    
-    await order.deleteOne(); // Ab DB se delete kar do
-    res.status(200).json({ message: 'Order and associated fabric images deleted successfully' }); 
+
+    await AuditLog.create({
+        action: 'order.delete',
+        entityType: 'Order',
+        entityId: order._id,
+        customer: order.customer,
+        before: {
+            orderNumber: order.orderNumber,
+            netAmount: order.netAmount,
+            totalAmount: order.totalAmount,
+            orderStatus: order.orderStatus
+        },
+        after: null,
+        reason: 'Order deleted',
+        by: {
+            userType: req.user?.role || 'admin',
+            id: req.user?._id || null,
+            name: req.user?.name || 'Admin'
+        }
+    });
+
+    await order.deleteOne();
+    res.status(200).json({ message: 'Order and associated fabric images deleted successfully' });
 });
 
 // 6. PUBLIC TRACK ORDER
@@ -556,7 +709,6 @@ const trackOrderPublic = catchAsync(async (req, res) => {
         throw httpError(400, 'Please enter the last 4 digits of the phone number used for this order');
     }
 
-    // ONE message for "no such order" and "wrong digits": never tell a stranger which one failed
     const notFound = () => httpError(404, 'No order found. Please check the order number and the last 4 digits of your phone number.');
 
     let num = String(orderNumber).trim();
@@ -577,7 +729,6 @@ const trackOrderPublic = catchAsync(async (req, res) => {
         throw notFound();
     }
 
-    // Only customer-safe information: no wages, no worker names, no phone numbers, no measurements
     res.status(200).json({
         orderNumber: order.orderNumber,
         bookingDate: order.bookingDate,
@@ -595,7 +746,6 @@ const trackOrderPublic = catchAsync(async (req, res) => {
 });
 
 // 4.1 UPDATE ORDER STATUS ONLY (admin). Does not touch prices, suits or payments.
-// "Delivered" is never set here: it goes through the delivery screen (payment settlement).
 const ORDER_STATUS_FLOW = {
     'Pending': ['In Progress', 'Completed', 'Cancelled'],
     'In Progress': ['Pending', 'Completed', 'Cancelled'],
@@ -603,7 +753,6 @@ const ORDER_STATUS_FLOW = {
     'Delivered': [],
     'Cancelled': []
 };
-// Set to false if you want to allow "Completed" even when some suits are not stitched yet
 const REQUIRE_ALL_SUITS_STITCHED_FOR_COMPLETED = true;
 
 const updateOrderStatus = catchAsync(async (req, res) => {
@@ -614,6 +763,9 @@ const updateOrderStatus = catchAsync(async (req, res) => {
     }
     if (orderStatus === 'Delivered') {
         throw httpError(400, '"Delivered" can only be set from the delivery screen.');
+    }
+    if (orderStatus === 'Cancelled') {
+        throw httpError(400, 'Order cancellation must be performed via /api/orders/:id/cancel');
     }
 
     const order = await Order.findById(req.params.id);
@@ -647,95 +799,505 @@ const updateOrderStatus = catchAsync(async (req, res) => {
     res.status(200).json(updated);
 });
 
-// 8. DELIVER ORDER & SETTLE PAYMENT / RECORD UDHAR OR OVERPAYMENT
+// 7.1.1 DELIVER ORDER & SETTLE PAYMENT / PREVIOUS DUES / CREDIT
 const deliverOrder = catchAsync(async (req, res) => {
     const { id } = req.params;
-    const { paymentMethod = 'Cash' } = req.body;
+    const {
+        billReceived,
+        duesReceived,
+        duesAllocations,
+        creditToUse,
+        paymentMethod = 'Cash',
+        note = '',
+        idempotencyKey,
+        receivedAmount // legacy alias for billReceived
+    } = req.body;
 
-    const order = await Order.findById(id).populate('customer', 'name phone whatsapp address city');
-    if (!order) {
-        throw httpError(404, 'Order not found');
-    }
+    const numBill = toMoney(billReceived !== undefined ? billReceived : receivedAmount, 'Bill received');
+    const numDues = toMoney(duesReceived, 'Dues received');
+    const numCredit = toMoney(creditToUse, 'Credit to use');
 
-    // An order can be delivered only ONCE (a double click must not post the ledger twice)
-    if (order.orderStatus === 'Delivered') {
-        throw httpError(400, 'This order has already been delivered');
-    }
-    if (order.orderStatus === 'Cancelled') {
-        throw httpError(400, 'A cancelled order cannot be delivered');
-    }
+    const result = await runInTransaction(async (session) => {
+        return withIdempotency(idempotencyKey, `order:deliver:${id}`, async () => {
+            const order = await Order.findById(id).session(session);
+            if (!order) {
+                throw httpError(404, 'Order not found');
+            }
 
-    // WHO delivered: from the login token, not from the request body
-    const parsedDeliveredBy = actorFrom(req.user);
+            if (order.orderStatus === 'Delivered') {
+                throw httpError(400, 'This order has already been delivered');
+            }
+            if (order.orderStatus === 'Cancelled') {
+                throw httpError(400, 'A cancelled order cannot be delivered');
+            }
 
-    const numReceived = toMoney(req.body.receivedAmount, 'Received amount');
-    const previousBalance = Number(order.balanceAmount) || 0;
-    const diff = previousBalance - numReceived; // Positive = Underpaid (Udhar), Negative = Overpaid (Credit)
+            const now = new Date();
+            const { customer, rawOrders, orders, payments } = await loadAccountData(order.customer, session);
+            let state = computeState({ customer, orders, payments });
 
-    // Update order status and delivery details
-    order.orderStatus = 'Delivered';
-    order.receivedAtDelivery = {
-        amount: numReceived,
-        date: new Date(),
-        paymentMethod: toText(paymentMethod, 30) || 'Cash'
-    };
-    order.deliveredBy = parsedDeliveredBy;
-    order.balanceAmount = Math.max(0, previousBalance - numReceived);
+            // 1. DUES: allocate and create payments
+            const duesAllocationsMade = [];
+            let duesCreditCreated = 0;
 
-    // If there is a customer attached, update their khata
-    const customer = await Customer.findById(order.customer?._id || order.customer);
-    let updatedKhataBalance = customer ? Number(customer.khataBalance) || 0 : 0;
+            if (numDues > 0) {
+                if (duesAllocations && Array.isArray(duesAllocations) && duesAllocations.length > 0) {
+                    const sum = duesAllocations.reduce((acc, a) => acc + toMoney(a.amount), 0);
+                    if (Math.abs(sum - numDues) > 0.01) {
+                        throw httpError(400, 'Explicit duesAllocations sum does not match duesReceived');
+                    }
+                    for (const alloc of duesAllocations) {
+                        const aAmt = toMoney(alloc.amount);
+                        if (aAmt <= 0) continue;
+                        if (alloc.applyTo === 'opening') {
+                            await createPayments(
+                                [
+                                    {
+                                        customer: order.customer,
+                                        order: null,
+                                        kind: 'receipt',
+                                        applyTo: 'opening',
+                                        amount: aAmt,
+                                        method: paymentMethod,
+                                        source: 'delivery',
+                                        date: now,
+                                        note: note || 'Dues payment applied to opening due at delivery'
+                                    }
+                                ],
+                                { user: req.user },
+                                session
+                            );
+                            duesAllocationsMade.push({ applyTo: 'opening', amount: aAmt });
+                        } else {
+                            await createPayments(
+                                [
+                                    {
+                                        customer: order.customer,
+                                        order: alloc.orderId,
+                                        kind: 'receipt',
+                                        applyTo: 'order',
+                                        amount: aAmt,
+                                        method: paymentMethod,
+                                        source: 'delivery',
+                                        date: now,
+                                        note: note || `Dues payment for order ${alloc.orderId} at delivery`
+                                    }
+                                ],
+                                { user: req.user },
+                                session
+                            );
+                            duesAllocationsMade.push({
+                                applyTo: 'order',
+                                orderId: alloc.orderId,
+                                orderNumber: alloc.orderNumber,
+                                amount: aAmt
+                            });
+                        }
+                    }
+                } else {
+                    const duesAlloc = allocateDues(numDues, state, { excludeOrderId: String(order._id) });
+                    for (const alloc of duesAlloc.allocations) {
+                        await createPayments(
+                            [
+                                {
+                                    customer: order.customer,
+                                    order: alloc.orderId || null,
+                                    kind: 'receipt',
+                                    applyTo: alloc.applyTo,
+                                    amount: alloc.amount,
+                                    method: paymentMethod,
+                                    source: 'delivery',
+                                    date: now,
+                                    note: note || (alloc.orderId ? `Dues payment for order ${alloc.orderId} at delivery` : 'Dues payment for opening balance')
+                                }
+                            ],
+                            { user: req.user },
+                            session
+                        );
+                        duesAllocationsMade.push(alloc);
+                    }
+                    if (duesAlloc.leftover > 0) {
+                        duesCreditCreated = duesAlloc.leftover;
+                        await createPayments(
+                            [
+                                {
+                                    customer: order.customer,
+                                    order: null,
+                                    kind: 'receipt',
+                                    applyTo: 'credit',
+                                    amount: duesAlloc.leftover,
+                                    method: paymentMethod,
+                                    source: 'delivery',
+                                    date: now,
+                                    note: note ? `${note} (excess dues to credit)` : 'Excess dues payment retained as customer credit'
+                                }
+                            ],
+                            { user: req.user },
+                            session
+                        );
+                    }
+                }
+                // Refresh state
+                state = computeState(await loadAccountData(order.customer, session));
+            }
 
-    if (customer) {
-        if (diff > 0) {
-            // Customer paid less than due -> Remaining amount is recorded as Udhar (debit)
-            updatedKhataBalance += diff;
-            await CustomerLedger.create({
-                customer: customer._id,
-                type: 'debit',
-                amount: diff,
-                runningBalance: updatedKhataBalance,
-                description: `Unpaid balance (Udhar) on delivery of Order #BT-${order.orderNumber}`,
-                orderId: order._id,
-                orderNumber: order.orderNumber
-            });
-        } else if (diff < 0) {
-            // Customer paid more than due -> Excess amount is recorded as Advance Credit
-            const excess = Math.abs(diff);
-            updatedKhataBalance -= excess;
-            await CustomerLedger.create({
-                customer: customer._id,
-                type: 'credit',
-                amount: excess,
-                runningBalance: updatedKhataBalance,
-                description: `Overpayment / Change retained on delivery of Order #BT-${order.orderNumber}`,
-                orderId: order._id,
-                orderNumber: order.orderNumber
-            });
-        } else if (numReceived > 0 && previousBalance > 0) {
-            // Exact payment received
-            await CustomerLedger.create({
-                customer: customer._id,
-                type: 'payment',
-                amount: numReceived,
-                runningBalance: updatedKhataBalance,
-                description: `Full payment settled on delivery of Order #BT-${order.orderNumber}`,
-                orderId: order._id,
-                orderNumber: order.orderNumber
-            });
-        }
+            // 2. CREDIT: apply to current order
+            if (numCredit > 0) {
+                if (numCredit > state.credit) {
+                    throw httpError(400, `Credit to use (Rs ${numCredit}) exceeds available credit (Rs ${state.credit})`);
+                }
+                const currentOrderEntry = state.orders.find((o) => o.orderId === String(order._id));
+                const remBal = currentOrderEntry ? currentOrderEntry.balanceAmount : order.balanceAmount;
+                if (numCredit > remBal) {
+                    throw httpError(400, `Credit to use (Rs ${numCredit}) exceeds order balance (Rs ${remBal})`);
+                }
 
-        customer.khataBalance = updatedKhataBalance;
-        await customer.save();
-    }
+                await createPayments(
+                    [
+                        {
+                            customer: order.customer,
+                            order: order._id,
+                            kind: 'credit_applied',
+                            applyTo: 'order',
+                            amount: numCredit,
+                            method: 'Credit',
+                            source: 'delivery',
+                            date: now,
+                            note: 'Credit applied at delivery'
+                        }
+                    ],
+                    { user: req.user },
+                    session
+                );
+                // Refresh state
+                state = computeState(await loadAccountData(order.customer, session));
+            }
 
-    const savedOrder = await order.save();
+            // 3. BILL: receive payment for this order
+            let billApplied = 0;
+            let billCreditCreated = 0;
 
-    res.status(200).json({
-        message: 'Order marked as Delivered and payment/Khata settled successfully',
-        order: savedOrder,
-        khataBalance: updatedKhataBalance
+            if (numBill > 0) {
+                const currentOrderEntry = state.orders.find((o) => o.orderId === String(order._id));
+                const remainingBill = currentOrderEntry ? currentOrderEntry.balanceAmount : order.balanceAmount;
+                billApplied = Math.min(numBill, remainingBill);
+                billCreditCreated = round2(numBill - billApplied);
+
+                if (billApplied > 0) {
+                    await createPayments(
+                        [
+                            {
+                                customer: order.customer,
+                                order: order._id,
+                                kind: 'receipt',
+                                applyTo: 'order',
+                                amount: billApplied,
+                                method: paymentMethod,
+                                source: 'delivery',
+                                date: now,
+                                note: note || `Bill payment on delivery for #BT-${order.orderNumber}`
+                            }
+                        ],
+                        { user: req.user },
+                        session
+                    );
+                }
+
+                if (billCreditCreated > 0) {
+                    await createPayments(
+                        [
+                            {
+                                customer: order.customer,
+                                order: null,
+                                kind: 'receipt',
+                                applyTo: 'credit',
+                                amount: billCreditCreated,
+                                method: paymentMethod,
+                                source: 'delivery',
+                                date: now,
+                                note: note ? `${note} (overpayment on bill)` : `Excess bill payment retained as credit (#BT-${order.orderNumber})`
+                            }
+                        ],
+                        { user: req.user },
+                        session
+                    );
+                }
+            }
+
+            // 4. Set Delivered fields
+            order.orderStatus = 'Delivered';
+            order.deliveredAt = now;
+            order.deliveredBy = actorFrom(req.user);
+            order.receivedAtDelivery = {
+                amount: numBill,
+                date: now,
+                paymentMethod: toText(paymentMethod, 30) || 'Cash'
+            };
+
+            await order.save({ session });
+
+            // 5. Recalculate customer
+            const finalAccount = await recalculateCustomer(order.customer, session);
+            const freshOrders = await Order.find({ customer: order.customer }).session(session).lean();
+            const finalOpenOrders = getOpenOrders(finalAccount, freshOrders);
+
+            const updatedOrder = await Order.findById(order._id)
+                .populate('customer', customerFieldsFor(req.user))
+                .session(session);
+
+            return {
+                message: 'Order delivered',
+                order: updatedOrder,
+                allocations: {
+                    bill: {
+                        received: numBill,
+                        applied: billApplied,
+                        remaining: updatedOrder.balanceAmount
+                    },
+                    dues: duesAllocationsMade,
+                    credit: {
+                        used: numCredit,
+                        created: round2(duesCreditCreated + billCreditCreated)
+                    }
+                },
+                account: {
+                    khataBalance: finalAccount.khataBalance,
+                    duesBalance: finalAccount.dues,
+                    creditBalance: finalAccount.credit,
+                    openingDue: finalAccount.openingDue
+                },
+                openOrders: finalOpenOrders,
+                khataBalance: finalAccount.khataBalance
+            };
+        }, session);
     });
+
+    res.status(200).json(result);
+});
+
+// 7.1 CANCEL ORDER (Admin only: refund cash or create credit)
+const cancelOrder = catchAsync(async (req, res) => {
+    const { id } = req.params;
+    const { reason, refund = {}, idempotencyKey } = req.body;
+
+    const cleanReason = String(reason || '').trim();
+    if (cleanReason.length < 3 || cleanReason.length > 300) {
+        throw httpError(400, 'A cancellation reason between 3 and 300 characters is required');
+    }
+
+    const result = await runInTransaction(async (session) => {
+        return withIdempotency(idempotencyKey, `order:cancel:${id}`, async () => {
+            const order = await Order.findById(id).session(session);
+            if (!order) {
+                throw httpError(404, 'Order not found');
+            }
+
+            if (order.orderStatus === 'Delivered') {
+                throw httpError(400, 'Delivered orders cannot be cancelled');
+            }
+            if (order.orderStatus === 'Cancelled') {
+                throw httpError(400, 'Order is already cancelled');
+            }
+
+            const paidAmt = Number(order.paidAmount) || 0;
+            const mode = refund.mode || 'none';
+
+            if (paidAmt > 0) {
+                if (mode !== 'cash' && mode !== 'credit') {
+                    throw httpError(400, 'Order has payments: refund mode ("cash" or "credit") is required');
+                }
+                if (mode === 'cash') {
+                    await createPayments(
+                        [
+                            {
+                                customer: order.customer,
+                                order: order._id,
+                                kind: 'refund',
+                                applyTo: 'order',
+                                amount: paidAmt,
+                                method: refund.method || 'Cash',
+                                source: 'cancel',
+                                note: refund.note || `Cash refund on order cancellation (#BT-${order.orderNumber})`
+                            }
+                        ],
+                        { user: req.user },
+                        session
+                    );
+                } else if (mode === 'credit') {
+                    await createPayments(
+                        [
+                            {
+                                customer: order.customer,
+                                order: order._id,
+                                kind: 'credit_created',
+                                applyTo: 'order',
+                                amount: paidAmt,
+                                method: 'Credit',
+                                source: 'cancel',
+                                note: refund.note || `Customer credit created from cancelled order #BT-${order.orderNumber}`
+                            }
+                        ],
+                        { user: req.user },
+                        session
+                    );
+                }
+            } else if (mode !== 'none') {
+                throw httpError(400, 'Refund mode must be "none" when no payments have been received');
+            }
+
+            order.orderStatus = 'Cancelled';
+            order.cancelledAt = new Date();
+            order.cancelledBy = actorFrom(req.user);
+            order.cancelReason = cleanReason;
+
+            await order.save({ session });
+            const newAccount = await recalculateCustomer(order.customer, session);
+
+            // Check wages
+            const wageEntriesCount = await WorkerLedger.countDocuments({ orderId: order._id }).session(session);
+            const warnings = wageEntriesCount > 0 ? [`Wages for ${wageEntriesCount} suit(s) were already credited and were not reversed.`] : [];
+
+            await AuditLog.create(
+                [
+                    {
+                        action: 'order.cancel',
+                        entityType: 'Order',
+                        entityId: order._id,
+                        customer: order.customer,
+                        before: { orderStatus: order.orderStatus, paidAmount: paidAmt },
+                        after: { orderStatus: 'Cancelled', paidAmount: 0 },
+                        reason: cleanReason,
+                        by: {
+                            userType: req.user?.role || 'admin',
+                            id: req.user?._id || null,
+                            name: req.user?.name || 'Admin'
+                        }
+                    }
+                ],
+                { session }
+            );
+
+            const updatedOrder = await Order.findById(order._id)
+                .populate('customer', customerFieldsFor(req.user))
+                .session(session);
+
+            return {
+                message: 'Order cancelled successfully',
+                order: updatedOrder,
+                account: {
+                    khataBalance: newAccount.khataBalance,
+                    duesBalance: newAccount.dues,
+                    creditBalance: newAccount.credit,
+                    openingDue: newAccount.openingDue
+                },
+                warnings
+            };
+        }, session);
+    });
+
+    res.status(200).json(result);
+});
+
+// 7.2 REFUND CANCELLED ORDER (Admin only: for legacy cancelled orders with paidAmount > 0)
+const refundCancelledOrder = catchAsync(async (req, res) => {
+    const { id } = req.params;
+    const { mode = 'cash', method = 'Cash', note = '', idempotencyKey } = req.body;
+
+    if (mode !== 'cash' && mode !== 'credit') {
+        throw httpError(400, 'Refund mode must be "cash" or "credit"');
+    }
+
+    const result = await runInTransaction(async (session) => {
+        return withIdempotency(idempotencyKey, `order:refund:${id}`, async () => {
+            const order = await Order.findById(id).session(session);
+            if (!order) {
+                throw httpError(404, 'Order not found');
+            }
+
+            if (order.orderStatus !== 'Cancelled') {
+                throw httpError(400, 'Refund endpoint is only for cancelled orders');
+            }
+
+            const paidAmt = Number(order.paidAmount) || 0;
+            if (paidAmt <= 0) {
+                throw httpError(400, 'Order has no paid amount to refund');
+            }
+
+            if (mode === 'cash') {
+                await createPayments(
+                    [
+                        {
+                            customer: order.customer,
+                            order: order._id,
+                            kind: 'refund',
+                            applyTo: 'order',
+                            amount: paidAmt,
+                            method: method || 'Cash',
+                            source: 'refund',
+                            note: note || `Cash refund on cancelled order #BT-${order.orderNumber}`
+                        }
+                    ],
+                    { user: req.user },
+                    session
+                );
+            } else {
+                await createPayments(
+                    [
+                        {
+                            customer: order.customer,
+                            order: order._id,
+                            kind: 'credit_created',
+                            applyTo: 'order',
+                            amount: paidAmt,
+                            method: 'Credit',
+                            source: 'refund',
+                            note: note || `Credit created from cancelled order #BT-${order.orderNumber}`
+                        }
+                    ],
+                    { user: req.user },
+                    session
+                );
+            }
+
+            const newAccount = await recalculateCustomer(order.customer, session);
+
+            await AuditLog.create(
+                [
+                    {
+                        action: 'order.refund',
+                        entityType: 'Order',
+                        entityId: order._id,
+                        customer: order.customer,
+                        before: { paidAmount: paidAmt },
+                        after: { paidAmount: 0 },
+                        reason: note || 'Refund on cancelled order',
+                        by: {
+                            userType: req.user?.role || 'admin',
+                            id: req.user?._id || null,
+                            name: req.user?.name || 'Admin'
+                        }
+                    }
+                ],
+                { session }
+            );
+
+            const updatedOrder = await Order.findById(order._id)
+                .populate('customer', customerFieldsFor(req.user))
+                .session(session);
+
+            return {
+                message: 'Refund processed successfully',
+                order: updatedOrder,
+                account: {
+                    khataBalance: newAccount.khataBalance,
+                    duesBalance: newAccount.dues,
+                    creditBalance: newAccount.credit,
+                    openingDue: newAccount.openingDue
+                }
+            };
+        }, session);
+    });
+
+    res.status(200).json(result);
 });
 
 module.exports = {
@@ -744,8 +1306,12 @@ module.exports = {
     getOrderById,
     getCustomerOrders,
     updateOrder,
+    addOrderPayment,
+    getOrderPayments,
     deleteOrder,
     trackOrderPublic,
     updateOrderStatus,
-    deliverOrder
+    deliverOrder,
+    cancelOrder,
+    refundCancelledOrder
 };
