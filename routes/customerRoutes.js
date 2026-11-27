@@ -14,7 +14,6 @@ const {
     settleCustomerKhata,
     applyCustomerCredit,
     refundCustomerCredit,
-    updateLegacyBalance,
     getCustomerKhataBalance
 } = require('../controllers/customerController');
 const { protect, adminOnly, requirePermission } = require('../middleware/authMiddleware');
@@ -38,7 +37,6 @@ router.get('/:id/ledger', protect, adminOnly, getCustomerLedger);
 router.post('/:id/settle', protect, adminOnly, settleCustomerKhata);
 router.post('/:id/apply-credit', protect, adminOnly, applyCustomerCredit);
 router.post('/:id/refund-credit', protect, adminOnly, refundCustomerCredit);
-router.patch('/:id/legacy-balance', protect, adminOnly, updateLegacyBalance);
 router.put('/:id', protect, adminOnly, upload.single('profileImage'), updateCustomer);
 router.delete('/:id', protect, adminOnly, deleteCustomer);
 router.delete('/:id/measurements/:category', protect, adminOnly, deleteMeasurementCategory);

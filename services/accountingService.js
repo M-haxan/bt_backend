@@ -34,7 +34,7 @@ const loadAccountData = async (customerId, session = null) => {
         throw httpError(404, 'Customer not found');
     }
 
-    let ordersQuery = Order.find({ customer: customerId });
+    let ordersQuery = Order.find({ customer: customerId }).sort({ bookingDate: -1, createdAt: -1 });
     if (session) ordersQuery = ordersQuery.session(session);
     const rawOrders = await ordersQuery.lean();
 
@@ -163,11 +163,14 @@ const getOpenOrders = (state, orders) => {
             const raw = orderMap.get(o.orderId);
             return {
                 orderId: o.orderId,
+                _id: o.orderId,
                 orderNumber: raw ? raw.orderNumber : null,
+                bookingDate: raw ? raw.bookingDate : null,
                 deliveredAt: o.deliveredAt,
                 netAmount: o.netAmount,
                 paidAmount: o.paidAmount,
-                balanceAmount: o.balanceAmount
+                balanceAmount: o.balanceAmount,
+                due: o.balanceAmount
             };
         });
 };

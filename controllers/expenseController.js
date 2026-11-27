@@ -33,11 +33,10 @@ const createSupplier = catchAsync(async (req, res) => {
 // 2. Get All Suppliers (Supports DB Pagination & Search)
 const getSuppliers = catchAsync(async (req, res) => {
     const { page, limit, search } = req.query;
-      const regex = new RegExp(escapeRegex(search.trim()), 'i');
 
     let query = {};
     if (search && search.trim()) {
-        const regex = new RegExp(search.trim(), 'i');
+        const regex = new RegExp(escapeRegex(search.trim()), 'i');
         query.$or = [
             { name: regex },
             { shopName: regex },
@@ -277,18 +276,6 @@ const settleSupplierPayment = catchAsync(async (req, res) => {
     supplier.balancePayable = Math.max(0, supplier.balancePayable - payAmount);
     await supplier.save();
 
-    // 4. Record in Shop Expenses Journal
-    await Expense.create({
-        title: `Vendor Payment - ${supplier.shopName}`,
-        category: 'Material & Supplies',
-        amount: payAmount,
-        date: paymentDate,
-        paidTo: supplier.shopName,
-        paymentMethod: paymentMethod || 'Cash',
-        supplierId: supplier._id,
-        notes: notes ? `Khata settlement: ${notes}` : 'Supplier Khata balance settlement'
-    });
-
     res.status(200).json({
         success: true,
         message: `Rs ${payAmount} paid to ${supplier.shopName} successfully`,
@@ -352,7 +339,6 @@ const createDirectExpense = catchAsync(async (req, res) => {
 // 8. Get All Shop Expenses (Supports DB Pagination & Search)
 const getExpenses = catchAsync(async (req, res) => {
     const { category, startDate, endDate, page, limit, search } = req.query;
-    const regex = new RegExp(escapeRegex(search.trim()), 'i');
 
     let query = {};
     if (category && category !== 'All') {
@@ -360,7 +346,7 @@ const getExpenses = catchAsync(async (req, res) => {
     }
 
     if (search && search.trim()) {
-        const regex = new RegExp(search.trim(), 'i');
+        const regex = new RegExp(escapeRegex(search.trim()), 'i');
         query.$or = [
             { title: regex },
             { paidTo: regex },

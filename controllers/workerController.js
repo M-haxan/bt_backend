@@ -4,6 +4,8 @@ const WorkerLedger = require('../models/WorkerLedger');
 const WorkerPayment = require('../models/WorkerPayment');
 const Expense = require('../models/Expense');
 const Supplier = require('../models/Supplier');
+const SupplierLedger = require('../models/SupplierLedger');
+const Payment = require('../models/Payment');
 const catchAsync = require('../middleware/asyncHandler');
 const { getImageMetadata, deleteUploadedImage } = require('../config/cloudinary');
 const { validatePassword } = require('./authController');
@@ -760,11 +762,34 @@ const adminAssignWorker = catchAsync(async (req, res) => {
 
 // 8.2 SHOP FINANCIAL SUMMARY (OWNER PROFIT VS WORKER EXPENSES VS OWNER LABOR)
 const getFinancialSummary = catchAsync(async (req, res) => {
-    // 1. All Orders Financials
-    const orders = await Order.find({});
+    const { startDate, endDate } = req.query;
+
+    let start = null;
+    let end = null;
+    if (startDate) {
+        start = new Date(startDate);
+        if (isNaN(start.getTime())) start = null;
+    }
+    if (endDate) {
+        end = new Date(endDate);
+        if (isNaN(end.getTime())) {
+            end = null;
+        } else if (endDate.length <= 10) {
+            end.setHours(23, 59, 59, 999);
+        }
+    }
+
+    // 1. All Non-Cancelled Orders Financials
+    const orderQuery = { orderStatus: { $ne: 'Cancelled' } };
+    if (start || end) {
+        orderQuery.bookingDate = {};
+        if (start) orderQuery.bookingDate.$gte = start;
+        if (end) orderQuery.bookingDate.$lte = end;
+    }
+    const orders = await Order.find(orderQuery);
     
     let totalRevenue = 0;
-    let totalAdvanceReceived = 0;
+    let totalOrderAdvance = 0;
     let totalBalanceReceivable = 0;
     let totalSuitsCount = 0;
     
@@ -775,9 +800,11 @@ const getFinancialSummary = catchAsync(async (req, res) => {
     let reworkCount = 0;
 
     orders.forEach(order => {
-        totalRevenue += (order.totalAmount || 0);
-        totalAdvanceReceived += (order.advancePaid || 0);
-        totalBalanceReceivable += (order.balanceAmount || 0);
+        const net = order.netAmount != null ? Number(order.netAmount) : (Number(order.totalAmount || 0) - Number(order.discountAmount || 0));
+        totalRevenue += net;
+        const paid = order.paidAmount != null ? Number(order.paidAmount) : Number(order.advancePaid || 0);
+        totalOrderAdvance += paid;
+        totalBalanceReceivable += Math.max(0, Number(order.balanceAmount || 0));
 
         if (order.suits && order.suits.length > 0) {
             order.suits.forEach(suit => {
@@ -810,9 +837,31 @@ const getFinancialSummary = catchAsync(async (req, res) => {
         }
     });
 
+    // Cash receiving (Advance + delivery + counter collections)
+    let totalAdvanceReceived = 0;
+    if (start || end) {
+        const paymentQuery = { status: { $ne: 'Void' } };
+        paymentQuery.date = {};
+        if (start) paymentQuery.date.$gte = start;
+        if (end) paymentQuery.date.$lte = end;
+
+        const periodPayments = await Payment.find(paymentQuery);
+        let paymentSum = 0;
+        periodPayments.forEach(p => { paymentSum += (p.amount || 0); });
+        totalAdvanceReceived = paymentSum > 0 ? paymentSum : totalOrderAdvance;
+    } else {
+        totalAdvanceReceived = totalOrderAdvance;
+    }
+
     // 2. Worker Ledgers Financials (Expenses)
-    const suitLedgers = await WorkerLedger.find({ type: 'suit' });
-    const advanceLedgers = await WorkerLedger.find({ type: 'advance' });
+    const workerLedgerQuery = {};
+    if (start || end) {
+        workerLedgerQuery.date = {};
+        if (start) workerLedgerQuery.date.$gte = start;
+        if (end) workerLedgerQuery.date.$lte = end;
+    }
+    const suitLedgers = await WorkerLedger.find({ ...workerLedgerQuery, type: 'suit' });
+    const advanceLedgers = await WorkerLedger.find({ ...workerLedgerQuery, type: 'advance' });
 
     let totalWorkerWagesIncurred = 0;
     let totalWorkerWagesPaid = 0;
@@ -832,24 +881,50 @@ const getFinancialSummary = catchAsync(async (req, res) => {
         totalAdvancesGiven += entry.amount;
     });
 
-    // 3. Direct Shop Expenses & Material Expenses
-    const allExpenses = await Expense.find({});
+    // 3. Direct Shop Expenses & Material Expenses (Exclude duplicate vendor settlement payments)
+    const expenseQuery = {
+        title: { $not: /^Vendor Payment/i }
+    };
+    if (start || end) {
+        expenseQuery.date = {};
+        if (start) expenseQuery.date.$gte = start;
+        if (end) expenseQuery.date.$lte = end;
+    }
+    const allExpenses = await Expense.find(expenseQuery);
     let totalShopExpenses = 0;
     allExpenses.forEach(exp => {
         totalShopExpenses += (exp.amount || 0);
     });
 
     // 4. Supplier Material Outstanding Debt (Abhi deny hain Material walon ko)
-    const allSuppliers = await Supplier.find({});
     let totalSupplierPayable = 0;
     let totalSupplierPurchases = 0;
     let totalSupplierPaid = 0;
 
-    allSuppliers.forEach(sup => {
-        totalSupplierPayable += (sup.balancePayable || 0);
-        totalSupplierPurchases += (sup.totalPurchases || 0);
-        totalSupplierPaid += (sup.totalPaid || 0);
-    });
+    if (start || end) {
+        const supLedgerQuery = {};
+        supLedgerQuery.date = {};
+        if (start) supLedgerQuery.date.$gte = start;
+        if (end) supLedgerQuery.date.$lte = end;
+
+        const periodPurchases = await SupplierLedger.find({ ...supLedgerQuery, type: 'purchase' });
+        const periodPayments = await SupplierLedger.find({ ...supLedgerQuery, type: 'payment' });
+
+        periodPurchases.forEach(p => { totalSupplierPurchases += (p.amount || 0); });
+        periodPayments.forEach(p => { totalSupplierPaid += (p.amount || 0); });
+
+        const allSuppliers = await Supplier.find({});
+        allSuppliers.forEach(sup => {
+            totalSupplierPayable += (sup.balancePayable || 0);
+        });
+    } else {
+        const allSuppliers = await Supplier.find({});
+        allSuppliers.forEach(sup => {
+            totalSupplierPayable += (sup.balancePayable || 0);
+            totalSupplierPurchases += (sup.totalPurchases || 0);
+            totalSupplierPaid += (sup.totalPaid || 0);
+        });
+    }
 
     // Total Kharcha = Worker Wages + Shop Expenses (Rent, Bills, Materials, etc.)
     const totalKharcha = totalWorkerWagesIncurred + totalShopExpenses;
@@ -863,19 +938,21 @@ const getFinancialSummary = catchAsync(async (req, res) => {
     const totalOwnerLaborEarnings = estimatedOwnerStitchValue + estimatedOwnerCutValue;
 
     res.status(200).json({
-        totalRevenue, // Total Kaam (Sales)
-        totalAdvanceReceived, // Total Receiving (Advance collected)
-        totalBalanceReceivable, // Abhi Lenay Hain (Customer Udhar)
+        totalRevenue: Math.round(totalRevenue), // Total Kaam (Sales)
+        totalAdvanceReceived: Math.round(totalAdvanceReceived), // Total Receiving (Advance + Delivery collected)
+        totalBalanceReceivable: Math.round(totalBalanceReceivable), // Abhi Lenay Hain (Customer Udhar)
         totalSuitsCount,
-        totalKharcha, // Total Kharcha (Worker wages + Shop Expenses)
-        totalShopExpenses, // Shop General + Material Expenses
+        totalKharcha: Math.round(totalKharcha), // Total Kharcha (Worker wages + Shop Expenses)
+        totalShopExpenses: Math.round(totalShopExpenses), // Shop General + Material Expenses
         counts: {
+            ordersCount: orders.length,
             ownerStitchedCount,
             ownerCuttingCount,
             workerStitchedCount,
             pendingInspectionCount,
             reworkCount
         },
+        ordersCount: orders.length,
         workerExpenses: {
             totalWorkerWagesIncurred,
             totalWorkerWagesPaid,
@@ -892,7 +969,11 @@ const getFinancialSummary = catchAsync(async (req, res) => {
             estimatedOwnerCutValue,
             totalOwnerLaborEarnings
         },
-        netShopBusinessProfit // Net Profit = Total Kaam - Total Kharcha
+        netShopBusinessProfit: Math.round(netShopBusinessProfit), // Net Profit = Total Kaam - Total Kharcha
+        filter: {
+            startDate: startDate || null,
+            endDate: endDate || null
+        }
     });
 });
 

@@ -73,7 +73,6 @@ const customerSchema = new mongoose.Schema({
         otherPreferences: { type: String, default: '' }, // Custom user defined preference
         tags: [{ type: String }] // Selected preference tags
     },
-    // Opening balance carried from the old system (Positive = owes shop, Negative = credit)
     legacyBalance: {
         type: Number,
         default: 0

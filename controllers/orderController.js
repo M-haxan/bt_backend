@@ -172,8 +172,6 @@ const createOrder = catchAsync(async (req, res) => {
                         balanceAmount: netAmount,
                         deliveryDate,
                         bookingDate,
-                        previousKhataAdjusted: { type: 'none', amount: 0 },
-                        migratedPhase1: true,
                         createdBy: actorFrom(req.user)
                     });
 
@@ -524,10 +522,6 @@ const updateOrder = catchAsync(async (req, res) => {
         throw httpError(400, 'Order total cannot be zero');
     }
 
-    if (order.netAmount == null && !order.migratedPhase1) {
-        throw httpError(409, 'Run the Phase 1 migration first');
-    }
-
     const netAmount = discountedSubtotal;
     if (netAmount < (Number(order.paidAmount) || 0)) {
         throw httpError(400, 'Order total cannot be lower than the amount already received. Refund first.');
@@ -602,8 +596,13 @@ const addOrderPayment = catchAsync(async (req, res) => {
                 throw httpError(400, `Cannot add payment to a ${order.orderStatus} order`);
             }
 
-            if (numAmount > order.balanceAmount) {
-                throw httpError(400, `Amount (Rs ${numAmount}) exceeds order balance of Rs ${order.balanceAmount}`);
+            const { customer, orders, payments } = await loadAccountData(order.customer, session);
+            const liveState = computeState({ customer, orders, payments });
+            const liveOrder = liveState.orders.find((o) => o.orderId === String(order._id));
+            const liveBalance = liveOrder ? liveOrder.balanceAmount : order.balanceAmount;
+
+            if (numAmount > liveBalance) {
+                throw httpError(400, `Amount (Rs ${numAmount}) exceeds order balance of Rs ${liveBalance}`);
             }
 
             const paymentDocs = await createPayments(
@@ -834,6 +833,7 @@ const deliverOrder = catchAsync(async (req, res) => {
             const now = new Date();
             const { customer, rawOrders, orders, payments } = await loadAccountData(order.customer, session);
             let state = computeState({ customer, orders, payments });
+            const initialOrderDue = state.orders.find((o) => o.orderId === String(order._id))?.balanceAmount ?? order.balanceAmount;
 
             // 1. DUES: allocate and create payments
             const duesAllocationsMade = [];
@@ -1059,6 +1059,18 @@ const deliverOrder = catchAsync(async (req, res) => {
                         created: round2(duesCreditCreated + billCreditCreated)
                     }
                 },
+                deliveryBreakdown: {
+                    billDue: initialOrderDue,
+                    creditUsed: numCredit,
+                    billPaidNow: billApplied,
+                    orderUdhaarRemaining: updatedOrder.balanceAmount,
+                    duesReceived: numDues,
+                    duesAllocations: duesAllocationsMade,
+                    creditCreated: round2(duesCreditCreated + billCreditCreated),
+                    newKhataBalance: finalAccount.khataBalance,
+                    newDuesBalance: finalAccount.dues,
+                    newCreditBalance: finalAccount.credit
+                },
                 account: {
                     khataBalance: finalAccount.khataBalance,
                     duesBalance: finalAccount.dues,
@@ -1144,6 +1156,7 @@ const cancelOrder = catchAsync(async (req, res) => {
                 throw httpError(400, 'Refund mode must be "none" when no payments have been received');
             }
 
+            const previousStatus = order.orderStatus;
             order.orderStatus = 'Cancelled';
             order.cancelledAt = new Date();
             order.cancelledBy = actorFrom(req.user);
@@ -1163,7 +1176,7 @@ const cancelOrder = catchAsync(async (req, res) => {
                         entityType: 'Order',
                         entityId: order._id,
                         customer: order.customer,
-                        before: { orderStatus: order.orderStatus, paidAmount: paidAmt },
+                        before: { orderStatus: previousStatus, paidAmount: paidAmt },
                         after: { orderStatus: 'Cancelled', paidAmount: 0 },
                         reason: cleanReason,
                         by: {

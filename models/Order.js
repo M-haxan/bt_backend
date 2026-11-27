@@ -114,19 +114,6 @@ const orderSchema = new mongoose.Schema({
         date: { type: Date, default: null },
         paymentMethod: { type: String, default: 'Cash' }
     },
-    // If previous customer Khata was adjusted on this order booking
-    previousKhataAdjusted: {
-        type: { 
-            type: String, 
-            enum: ['none', 'added_due', 'deducted_advance'], 
-            default: 'none' 
-        },
-        amount: { type: Number, default: 0 }
-    },
-    legacyKhataAdjusted: {
-        type: { type: String },
-        amount: { type: Number, default: 0 }
-    },
     createdBy: {
         userType: { type: String, enum: ['admin', 'worker'], default: 'admin' },
         workerId: { type: mongoose.Schema.Types.ObjectId, ref: 'Worker', default: null },
