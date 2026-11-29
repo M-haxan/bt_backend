@@ -837,18 +837,33 @@ const getFinancialSummary = catchAsync(async (req, res) => {
         }
     });
 
-    // Cash receiving (Advance + delivery + counter collections)
+    // Cash receiving (Advance + delivery + counter collections - active cash only)
     let totalAdvanceReceived = 0;
+    const basePaymentQuery = {
+        status: 'active',
+        kind: { $in: ['receipt', 'refund'] }
+    };
     if (start || end) {
-        const paymentQuery = { status: { $ne: 'Void' } };
-        paymentQuery.date = {};
-        if (start) paymentQuery.date.$gte = start;
-        if (end) paymentQuery.date.$lte = end;
+        basePaymentQuery.date = {};
+        if (start) basePaymentQuery.date.$gte = start;
+        if (end) basePaymentQuery.date.$lte = end;
+    }
 
-        const periodPayments = await Payment.find(paymentQuery);
-        let paymentSum = 0;
-        periodPayments.forEach(p => { paymentSum += (p.amount || 0); });
-        totalAdvanceReceived = paymentSum > 0 ? paymentSum : totalOrderAdvance;
+    const periodPayments = await Payment.find(basePaymentQuery);
+    let cashNet = 0;
+    periodPayments.forEach(p => {
+        if (p.kind === 'receipt') cashNet += (p.amount || 0);
+        else if (p.kind === 'refund') cashNet -= (p.amount || 0);
+    });
+
+    const periodPaymentDocsCount = await Payment.countDocuments(
+        (start || end) ? {
+            date: { ...(start ? { $gte: start } : {}), ...(end ? { $lte: end } : {}) }
+        } : {}
+    );
+
+    if (periodPaymentDocsCount > 0) {
+        totalAdvanceReceived = Math.max(0, cashNet);
     } else {
         totalAdvanceReceived = totalOrderAdvance;
     }
