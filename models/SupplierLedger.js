@@ -25,6 +25,11 @@ const supplierLedgerSchema = new mongoose.Schema({
         required: [true, 'Transaction amount is required'],
         min: [0, 'Amount cannot be negative']
     },
+    paidAmount: {
+        type: Number,
+        default: 0,
+        min: [0, 'Paid amount cannot be negative']
+    },
     paymentStatus: {
         type: String,
         enum: ['Paid', 'Unpaid', 'Partial'],

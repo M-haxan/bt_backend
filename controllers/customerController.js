@@ -534,18 +534,33 @@ const formatStatementEntries = (stmt, rawOrders, payments) => {
 
     return stmt.entries.map((e, idx) => {
         const ord = e.orderId ? orderMap.get(String(e.orderId)) : null;
-        const pay = payments.find((p) => p.date && new Date(p.date).getTime() === new Date(e.date).getTime() && Math.abs(p.amount - e.amount) < 0.01);
+        const pay =
+            payments.find(
+                (p) =>
+                    p.date &&
+                    new Date(p.date).getTime() === new Date(e.date).getTime() &&
+                    Math.abs(p.amount - e.amount) < 0.01 &&
+                    (!e.orderId || !p.order || String(p.order) === String(e.orderId))
+            ) ||
+            payments.find(
+                (p) => p.date && new Date(p.date).getTime() === new Date(e.date).getTime() && Math.abs(p.amount - e.amount) < 0.01
+            );
         const orderNumber = ord ? ord.orderNumber : null;
         const receiptNumber = pay ? pay.receiptNumber : null;
         const method = pay ? pay.method : (e.type === 'delivery' ? 'Cash' : null);
         const by = pay ? pay.createdBy?.name : (ord?.deliveredBy?.name || 'Admin');
+        const amtStr = `Rs ${round2(e.amount).toLocaleString()}`;
 
         let description = e.description;
         if (!description) {
             if (e.type === 'delivery') {
                 description = `Order #BT-${orderNumber || ''} delivered (bill Rs ${e.amount?.toLocaleString()})`;
             } else if (e.type === 'receipt:order') {
-                description = `Payment received for #BT-${orderNumber || ''} (${receiptNumber || ''}, ${method || 'Cash'})`;
+                if (ord?.orderStatus === 'Cancelled' || Math.abs(round2(e.delta)) < 0.01) {
+                    description = `Advance payment received for #BT-${orderNumber || ''} — ${amtStr} (${receiptNumber ? `${receiptNumber}, ` : ''}${method || 'Cash'})`;
+                } else {
+                    description = `Payment received for #BT-${orderNumber || ''} (${receiptNumber || ''}, ${method || 'Cash'})`;
+                }
             } else if (e.type === 'receipt:opening') {
                 description = `Payment received for legacy opening due (${receiptNumber || ''}, ${method || 'Cash'})`;
             } else if (e.type === 'receipt:credit') {
@@ -555,9 +570,11 @@ const formatStatementEntries = (stmt, rawOrders, payments) => {
             } else if (e.type === 'credit_applied:opening') {
                 description = 'Credit applied to opening due';
             } else if (e.type === 'credit_created:order') {
-                description = `Credit created from cancelled order #BT-${orderNumber || ''}`;
+                description = `Credit created from cancelled order #BT-${orderNumber || ''} — ${amtStr}`;
+            } else if (e.type === 'refund:order') {
+                description = `Refund on cancelled order #BT-${orderNumber || ''} — ${amtStr} (${method || 'Cash'})`;
             } else if (e.type.startsWith('refund')) {
-                description = `Refund issued (${method || 'Cash'})`;
+                description = `Refund issued — ${amtStr} (${method || 'Cash'})`;
             } else {
                 description = `Transaction (${e.type})`;
             }

@@ -180,6 +180,7 @@ const addSupplierPurchase = catchAsync(async (req, res) => {
         itemDetails: itemDetails || 'Material items purchase',
         type: 'purchase',
         amount: purchaseAmount,
+        paidAmount: isPaidNow ? purchaseAmount : 0,
         paymentStatus: isPaidNow ? 'Paid' : 'Unpaid',
         paymentMethod: paymentMethod || (isPaidNow ? 'Cash' : 'Credit'),
         notes: notes || ''
@@ -203,6 +204,7 @@ const addSupplierPurchase = catchAsync(async (req, res) => {
         paidTo: supplier.shopName,
         paymentMethod: isPaidNow ? (paymentMethod || 'Cash') : 'Credit',
         supplierId: supplier._id,
+        supplierLedgerId: ledgerEntry._id,
         notes: isPaidNow ? 'Paid immediately' : 'Purchased on Udhar / Credit'
     });
 
@@ -237,6 +239,20 @@ const settleSupplierPayment = catchAsync(async (req, res) => {
         });
     }
 
+    const currentPayable = Number(supplier.balancePayable) || 0;
+    if (currentPayable <= 0) {
+        return res.status(400).json({
+            success: false,
+            message: `No payable balance remaining for ${supplier.shopName}`
+        });
+    }
+    if (payAmount > currentPayable) {
+        return res.status(400).json({
+            success: false,
+            message: `Payment amount (Rs ${payAmount.toLocaleString()}) cannot exceed payable balance (Rs ${currentPayable.toLocaleString()})`
+        });
+    }
+
     // 1. Create Payment Ledger Entry
     const paymentDate = date ? new Date(date) : new Date();
     const paymentEntry = await SupplierLedger.create({
@@ -250,7 +266,7 @@ const settleSupplierPayment = catchAsync(async (req, res) => {
         notes: notes || 'Supplier Khata balance settlement'
     });
 
-    // 2. Mark previous unpaid purchases as Paid/Settled (FIFO)
+    // 2. Mark previous unpaid/partial purchases as Paid/Settled (FIFO using remaining due)
     let remainingToSettle = payAmount;
     const unpaidPurchases = await SupplierLedger.find({
         supplier: id,
@@ -260,11 +276,23 @@ const settleSupplierPayment = catchAsync(async (req, res) => {
 
     for (const purchase of unpaidPurchases) {
         if (remainingToSettle <= 0) break;
-        if (remainingToSettle >= purchase.amount) {
+        const alreadyPaid = Number(purchase.paidAmount) || 0;
+        const dueOnPurchase = Math.max(0, purchase.amount - alreadyPaid);
+
+        if (dueOnPurchase <= 0) {
+            purchase.paidAmount = purchase.amount;
             purchase.paymentStatus = 'Paid';
-            remainingToSettle -= purchase.amount;
+            await purchase.save();
+            continue;
+        }
+
+        if (remainingToSettle >= dueOnPurchase) {
+            purchase.paidAmount = purchase.amount;
+            purchase.paymentStatus = 'Paid';
+            remainingToSettle -= dueOnPurchase;
             await purchase.save();
         } else {
+            purchase.paidAmount = alreadyPaid + remainingToSettle;
             purchase.paymentStatus = 'Partial';
             remainingToSettle = 0;
             await purchase.save();
@@ -273,8 +301,22 @@ const settleSupplierPayment = catchAsync(async (req, res) => {
 
     // 3. Update Supplier overall balances
     supplier.totalPaid += payAmount;
-    supplier.balancePayable = Math.max(0, supplier.balancePayable - payAmount);
+    supplier.balancePayable = Math.max(0, currentPayable - payAmount);
     await supplier.save();
+
+    // If total payable is now 0, mark any leftover legacy Partial/Unpaid entries as Paid
+    if (supplier.balancePayable === 0) {
+        const leftoverPurchases = await SupplierLedger.find({
+            supplier: id,
+            type: 'purchase',
+            paymentStatus: { $in: ['Unpaid', 'Partial'] }
+        });
+        for (const lp of leftoverPurchases) {
+            lp.paidAmount = lp.amount;
+            lp.paymentStatus = 'Paid';
+            await lp.save();
+        }
+    }
 
     res.status(200).json({
         success: true,
@@ -295,6 +337,13 @@ const deleteSupplier = catchAsync(async (req, res) => {
         return res.status(404).json({
             success: false,
             message: 'Supplier not found'
+        });
+    }
+
+    if ((Number(supplier.balancePayable) || 0) > 0) {
+        return res.status(400).json({
+            success: false,
+            message: `Cannot delete ${supplier.shopName}: Rs ${supplier.balancePayable.toLocaleString()} payable balance is still pending.`
         });
     }
 
@@ -409,7 +458,7 @@ const getExpenses = catchAsync(async (req, res) => {
     });
 });
 
-// 9. Delete Direct Expense
+// 9. Delete Direct Expense (and reverse linked supplier purchase if applicable)
 const deleteExpense = catchAsync(async (req, res) => {
     const { id } = req.params;
 
@@ -419,6 +468,56 @@ const deleteExpense = catchAsync(async (req, res) => {
             success: false,
             message: 'Expense not found'
         });
+    }
+
+    if (expense.supplierId) {
+        const supplier = await Supplier.findById(expense.supplierId);
+        let ledgerEntry = expense.supplierLedgerId
+            ? await SupplierLedger.findById(expense.supplierLedgerId)
+            : null;
+
+        // Legacy fallback when supplierLedgerId wasn't stored on Expense
+        if (!ledgerEntry && supplier) {
+            const expectedPrefix = `${supplier.shopName} - `;
+            const parsedItem = expense.title?.startsWith(expectedPrefix)
+                ? expense.title.slice(expectedPrefix.length)
+                : null;
+            const fallbackQuery = {
+                supplier: expense.supplierId,
+                type: 'purchase',
+                amount: expense.amount
+            };
+            if (parsedItem) fallbackQuery.itemDetails = parsedItem;
+            ledgerEntry = await SupplierLedger.findOne(fallbackQuery).sort({ createdAt: -1 });
+        }
+
+        if (ledgerEntry) {
+            const isCreditPurchase = expense.paymentMethod === 'Credit';
+            const hasSettlementPayments =
+                isCreditPurchase &&
+                (ledgerEntry.paymentStatus === 'Paid' ||
+                    ledgerEntry.paymentStatus === 'Partial' ||
+                    (Number(ledgerEntry.paidAmount) || 0) > 0);
+
+            if (hasSettlementPayments) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Cannot delete this supplier purchase expense because settlement payments have already been applied to it.'
+                });
+            }
+
+            if (supplier) {
+                supplier.totalPurchases = Math.max(0, (supplier.totalPurchases || 0) - ledgerEntry.amount);
+                if (ledgerEntry.paymentStatus === 'Paid') {
+                    supplier.totalPaid = Math.max(0, (supplier.totalPaid || 0) - ledgerEntry.amount);
+                } else {
+                    supplier.balancePayable = Math.max(0, (supplier.balancePayable || 0) - ledgerEntry.amount);
+                }
+                await supplier.save();
+            }
+
+            await ledgerEntry.deleteOne();
+        }
     }
 
     await Expense.findByIdAndDelete(id);

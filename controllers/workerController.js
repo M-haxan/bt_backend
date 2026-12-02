@@ -1,5 +1,6 @@
 const Worker = require('../models/Worker');
 const Order = require('../models/Order');
+const Customer = require('../models/Customer');
 const WorkerLedger = require('../models/WorkerLedger');
 const WorkerPayment = require('../models/WorkerPayment');
 const Expense = require('../models/Expense');
@@ -476,6 +477,11 @@ const adminApproveSuit = catchAsync(async (req, res) => {
         throw new Error('Order not found');
     }
 
+    if (['Delivered', 'Cancelled'].includes(order.orderStatus)) {
+        res.status(400);
+        throw new Error(`${order.orderStatus} orders are locked.`);
+    }
+
     const suit = order.suits.id(suitId);
     if (!suit) {
         res.status(404);
@@ -485,6 +491,14 @@ const adminApproveSuit = catchAsync(async (req, res) => {
     if (suit.stitchingStatus === 'Stitched') {
         res.status(400);
         throw new Error('Suit is already approved');
+    }
+
+    // Suit must be assigned to a Karigar or Owner/Self before Pass & Stitched
+    const workerId = suit.stitching?.assignedWorker || suit.assignedWorker;
+    const isSelf = Boolean(suit.stitching?.isSelf);
+    if (!isSelf && !workerId) {
+        res.status(400);
+        throw new Error('Please assign this suit to a Karigar or Owner/Self before marking it Pass & Stitched.');
     }
 
     suit.stitchingStatus = 'Stitched';
@@ -499,10 +513,6 @@ const adminApproveSuit = catchAsync(async (req, res) => {
     if (suit.finishing && suit.finishing.status !== 'Completed') {
         suit.finishing.status = 'Completed';
     }
-
-    // Determine worker to credit
-    const workerId = suit.stitching?.assignedWorker || suit.assignedWorker;
-    const isSelf = suit.stitching?.isSelf || (!workerId);
 
     // If assigned to an external worker and not already credited
     if (!isSelf && workerId) {
@@ -530,9 +540,11 @@ const adminApproveSuit = catchAsync(async (req, res) => {
         }
     }
 
-    // Check if all suits in the order are stitched
-    const allStitched = order.suits.every(s => s.stitchingStatus === 'Stitched');
-    if (allStitched && order.orderStatus === 'Pending') {
+    // Auto-complete order when all suits are stitched; move Pending -> In Progress on partial stitch
+    const allStitched = order.suits.length > 0 && order.suits.every(s => s.stitchingStatus === 'Stitched');
+    if (allStitched && !['Delivered', 'Cancelled'].includes(order.orderStatus)) {
+        order.orderStatus = 'Completed';
+    } else if (!allStitched && order.orderStatus === 'Pending') {
         order.orderStatus = 'In Progress';
     }
 
@@ -779,7 +791,7 @@ const getFinancialSummary = catchAsync(async (req, res) => {
         }
     }
 
-    // 1. All Non-Cancelled Orders Financials
+    // 1. Workshop & Booked Orders Stats (Non-Cancelled Orders — keeps AdminDashboard suit counts intact)
     const orderQuery = { orderStatus: { $ne: 'Cancelled' } };
     if (start || end) {
         orderQuery.bookingDate = {};
@@ -788,9 +800,7 @@ const getFinancialSummary = catchAsync(async (req, res) => {
     }
     const orders = await Order.find(orderQuery);
     
-    let totalRevenue = 0;
     let totalOrderAdvance = 0;
-    let totalBalanceReceivable = 0;
     let totalSuitsCount = 0;
     
     let ownerStitchedCount = 0;
@@ -800,11 +810,8 @@ const getFinancialSummary = catchAsync(async (req, res) => {
     let reworkCount = 0;
 
     orders.forEach(order => {
-        const net = order.netAmount != null ? Number(order.netAmount) : (Number(order.totalAmount || 0) - Number(order.discountAmount || 0));
-        totalRevenue += net;
         const paid = order.paidAmount != null ? Number(order.paidAmount) : Number(order.advancePaid || 0);
         totalOrderAdvance += paid;
-        totalBalanceReceivable += Math.max(0, Number(order.balanceAmount || 0));
 
         if (order.suits && order.suits.length > 0) {
             order.suits.forEach(suit => {
@@ -835,6 +842,51 @@ const getFinancialSummary = catchAsync(async (req, res) => {
                 }
             });
         }
+    });
+
+    // 1b. Realized Revenue (ONLY Delivered orders, filtered by delivery date — matches Customer Khata)
+    const allDeliveredOrders = await Order.find({ orderStatus: 'Delivered' }).lean();
+    const periodDeliveredOrders = allDeliveredOrders.filter((order) => {
+        if (!start && !end) return true;
+        const effDate = new Date(
+            order.deliveredAt || order.receivedAtDelivery?.date || order.updatedAt || order.createdAt
+        );
+        if (isNaN(effDate.getTime())) return false;
+        if (start && effDate < start) return false;
+        if (end && effDate > end) return false;
+        return true;
+    });
+
+    let totalRevenue = 0;
+    periodDeliveredOrders.forEach((order) => {
+        const net = order.netAmount != null
+            ? Number(order.netAmount)
+            : (Number(order.totalAmount || 0) - Number(order.discountAmount || 0));
+        totalRevenue += net;
+    });
+    const deliveredOrdersCount = periodDeliveredOrders.length;
+
+    // 1c. Live Customer Receivables (Delivered order dues + legacy opening dues = sum of Customer.duesBalance)
+    const customerDuesAgg = await Customer.aggregate([
+        { $group: { _id: null, total: { $sum: { $ifNull: ['$duesBalance', 0] } } } }
+    ]);
+    const totalBalanceReceivable = Math.max(0, customerDuesAgg[0]?.total || 0);
+
+    // 1d. Active / Undelivered Orders Pipeline (Informational only — excluded from Revenue & Receivable)
+    const activePipelineOrders = await Order.find({
+        orderStatus: { $nin: ['Delivered', 'Cancelled'] }
+    }).lean();
+    let pipelineTotalValue = 0;
+    let pipelineAdvancePaid = 0;
+    let pipelineRemaining = 0;
+    activePipelineOrders.forEach((order) => {
+        const net = order.netAmount != null
+            ? Number(order.netAmount)
+            : (Number(order.totalAmount || 0) - Number(order.discountAmount || 0));
+        const paid = order.paidAmount != null ? Number(order.paidAmount) : Number(order.advancePaid || 0);
+        pipelineTotalValue += net;
+        pipelineAdvancePaid += paid;
+        pipelineRemaining += Math.max(0, net - paid);
     });
 
     // Cash receiving (Advance + delivery + counter collections - active cash only)
@@ -953,21 +1005,29 @@ const getFinancialSummary = catchAsync(async (req, res) => {
     const totalOwnerLaborEarnings = estimatedOwnerStitchValue + estimatedOwnerCutValue;
 
     res.status(200).json({
-        totalRevenue: Math.round(totalRevenue), // Total Kaam (Sales)
-        totalAdvanceReceived: Math.round(totalAdvanceReceived), // Total Receiving (Advance + Delivery collected)
-        totalBalanceReceivable: Math.round(totalBalanceReceivable), // Abhi Lenay Hain (Customer Udhar)
+        totalRevenue: Math.round(totalRevenue), // Realized Sales (Delivered orders only)
+        totalAdvanceReceived: Math.round(totalAdvanceReceived), // Total Receiving (Advance + Delivery + Settlements - Refunds)
+        totalBalanceReceivable: Math.round(totalBalanceReceivable), // Abhi Lenay Hain (Customer.duesBalance total)
         totalSuitsCount,
         totalKharcha: Math.round(totalKharcha), // Total Kharcha (Worker wages + Shop Expenses)
         totalShopExpenses: Math.round(totalShopExpenses), // Shop General + Material Expenses
         counts: {
-            ordersCount: orders.length,
+            ordersCount: deliveredOrdersCount,
+            bookedOrdersCount: orders.length,
+            deliveredOrdersCount,
             ownerStitchedCount,
             ownerCuttingCount,
             workerStitchedCount,
             pendingInspectionCount,
             reworkCount
         },
-        ordersCount: orders.length,
+        ordersCount: deliveredOrdersCount,
+        activePipeline: {
+            ordersCount: activePipelineOrders.length,
+            totalValue: Math.round(pipelineTotalValue),
+            advancePaid: Math.round(pipelineAdvancePaid),
+            remainingBalance: Math.round(pipelineRemaining)
+        },
         workerExpenses: {
             totalWorkerWagesIncurred,
             totalWorkerWagesPaid,
@@ -1131,7 +1191,13 @@ const calculateWorkerSalary = catchAsync(async (req, res) => {
         }
     });
 
-    const netPaid = totalEarned - totalAdvance;
+    const deductedAdvance = totalAdvance > 0
+        ? Math.min(Math.max(0, totalEarned), totalAdvance)
+        : totalAdvance;
+    const carryForwardAdvance = totalAdvance > 0
+        ? Math.max(0, totalAdvance - deductedAdvance)
+        : 0;
+    const netPaid = Math.max(0, totalEarned - deductedAdvance);
 
     res.status(200).json({
         workerId,
@@ -1139,6 +1205,8 @@ const calculateWorkerSalary = catchAsync(async (req, res) => {
         endDate: end,
         totalEarned,
         totalAdvance,
+        deductedAdvance,
+        carryForwardAdvance,
         netPaid,
         suits,
         advances
@@ -1188,32 +1256,65 @@ const payWorkerSalary = catchAsync(async (req, res) => {
         }
     });
 
-    const netPaid = totalEarned - totalAdvance;
+    if (totalEarned <= 0 && totalAdvance > 0) {
+        res.status(400);
+        throw new Error('No pending suit earnings found in this date range to deduct advance from');
+    }
 
-    // Create Payment history record
+    const deductedAdvance = totalAdvance > 0
+        ? Math.min(Math.max(0, totalEarned), totalAdvance)
+        : totalAdvance;
+    const carryForwardAdvance = totalAdvance > 0
+        ? Math.max(0, totalAdvance - deductedAdvance)
+        : 0;
+    const netPaid = Math.max(0, totalEarned - deductedAdvance);
+
+    const autoCarryNote = carryForwardAdvance > 0
+        ? `Advance Rs ${deductedAdvance.toLocaleString()} deducted; Rs ${carryForwardAdvance.toLocaleString()} carried forward`
+        : '';
+    const finalNotes = [notes, autoCarryNote].filter(Boolean).join(' | ');
+
+    // Create Payment history record (records actually deducted advance and non-negative netPaid)
     const payment = await WorkerPayment.create({
         worker: workerId,
         startDate: start,
         endDate: end,
         totalEarned,
-        totalAdvance,
+        totalAdvance: deductedAdvance,
         netPaid,
-        notes: notes || ''
+        notes: finalNotes
     });
 
-    // Update ledger entries status to Paid
+    // Update settled ledger entries status to Paid
     await WorkerLedger.updateMany(
         { _id: { $in: pendingEntries.map(e => e._id) } },
         { status: 'Paid', paymentId: payment._id }
     );
 
-    // Update worker running advance total
-    worker.advanceAmount = Math.max(0, worker.advanceAmount - totalAdvance);
+    // Carry forward unrecovered excess advance as a new Pending entry for the next period
+    let carryForwardEntry = null;
+    if (carryForwardAdvance > 0) {
+        carryForwardEntry = await WorkerLedger.create({
+            worker: workerId,
+            type: 'advance',
+            amount: carryForwardAdvance,
+            description: `Advance Carried Forward (unrecovered from ${start.toLocaleDateString()} - ${end.toLocaleDateString()})`,
+            status: 'Pending',
+            date: new Date(end.getTime() + 1)
+        });
+    }
+
+    // Deduct ONLY the recovered portion from worker's running advance balance
+    worker.advanceAmount = Math.max(0, worker.advanceAmount - deductedAdvance);
     await worker.save();
 
     res.status(201).json({
-        message: 'Salary payment processed successfully',
+        message: carryForwardAdvance > 0
+            ? `Salary settled. Rs ${carryForwardAdvance.toLocaleString()} advance carried forward.`
+            : 'Salary payment processed successfully',
         payment,
+        carryForwardAdvance,
+        carryForwardEntry,
         worker: {
             _id: worker._id,
             name: worker.name,

@@ -45,6 +45,11 @@ const expenseSchema = new mongoose.Schema({
         ref: 'Supplier',
         default: null
     },
+    supplierLedgerId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'SupplierLedger',
+        default: null
+    },
     notes: {
         type: String,
         trim: true,
