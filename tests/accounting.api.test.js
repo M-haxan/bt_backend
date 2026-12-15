@@ -517,5 +517,103 @@ describe('Accounting API Integration Tests', () => {
             .set('Authorization', `Bearer ${adminToken}`)
             .expect(400);
     });
+
+    test('deliverOrder validates explicit duesAllocations (cross-customer, over-balance, opening due, valid split)', async () => {
+        const custA = await Customer.create({ customerNumber: 9101, name: 'Alloc Cust A', phone: '03003030301', legacyBalance: 300, khataBalance: 300, duesBalance: 300 });
+        const custB = await Customer.create({ customerNumber: 9102, name: 'Alloc Cust B', phone: '03003030302', khataBalance: 0 });
+
+        const oldDeliveredA = await Order.create({
+            orderNumber: 1101,
+            customer: custA._id,
+            subtotal: 1000,
+            netAmount: 1000,
+            totalAmount: 1000,
+            paidAmount: 0,
+            balanceAmount: 1000,
+            orderStatus: 'Delivered',
+            deliveredAt: new Date(Date.now() - 86400000),
+            suits: [{ serviceType: 'Shalwar Qameez', price: 1000, fabricDetails: 'Cotton', volumeNo: '1' }]
+        });
+
+        const currentOrderA = await Order.create({
+            orderNumber: 1102,
+            customer: custA._id,
+            subtotal: 1500,
+            netAmount: 1500,
+            totalAmount: 1500,
+            paidAmount: 0,
+            balanceAmount: 1500,
+            orderStatus: 'Completed',
+            suits: [{ serviceType: 'Shalwar Qameez', price: 1500, fabricDetails: 'Latha', volumeNo: '2' }]
+        });
+
+        const orderB = await Order.create({
+            orderNumber: 1103,
+            customer: custB._id,
+            subtotal: 1000,
+            netAmount: 1000,
+            totalAmount: 1000,
+            paidAmount: 0,
+            balanceAmount: 1000,
+            orderStatus: 'Delivered',
+            deliveredAt: new Date(Date.now() - 86400000),
+            suits: [{ serviceType: 'Shalwar Qameez', price: 1000, fabricDetails: 'Cotton', volumeNo: '3' }]
+        });
+
+        // 1. Cross-customer order allocation rejected
+        await request(app)
+            .put(`/api/orders/${currentOrderA._id}/deliver`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+                billReceived: 1500,
+                duesReceived: 500,
+                duesAllocations: [{ applyTo: 'order', orderId: orderB._id, amount: 500 }],
+                paymentMethod: 'Cash'
+            })
+            .expect(400);
+
+        // 2. Over-balance order allocation rejected
+        await request(app)
+            .put(`/api/orders/${currentOrderA._id}/deliver`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+                billReceived: 1500,
+                duesReceived: 1200,
+                duesAllocations: [{ applyTo: 'order', orderId: oldDeliveredA._id, amount: 1200 }],
+                paymentMethod: 'Cash'
+            })
+            .expect(400);
+
+        // 3. Over-openingDue allocation rejected
+        await request(app)
+            .put(`/api/orders/${currentOrderA._id}/deliver`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+                billReceived: 1500,
+                duesReceived: 400,
+                duesAllocations: [{ applyTo: 'opening', amount: 400 }],
+                paymentMethod: 'Cash'
+            })
+            .expect(400);
+
+        // 4. Valid explicit split across opening due and prior delivered order succeeds
+        const okRes = await request(app)
+            .put(`/api/orders/${currentOrderA._id}/deliver`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+                billReceived: 1500,
+                duesReceived: 1300,
+                duesAllocations: [
+                    { applyTo: 'opening', amount: 300 },
+                    { applyTo: 'order', orderId: oldDeliveredA._id, amount: 1000 }
+                ],
+                paymentMethod: 'Cash'
+            })
+            .expect(200);
+
+        expect(okRes.body.khataBalance).toBe(0);
+        expect(okRes.body.account.duesBalance).toBe(0);
+        expect(okRes.body.account.openingDue).toBe(0);
+    });
 });
 

@@ -772,24 +772,29 @@ const adminAssignWorker = catchAsync(async (req, res) => {
     return adminAssignStage(req, res);
 });
 
+const PKT_OFFSET_MS = 5 * 60 * 60 * 1000;
+
+// Parse YYYY-MM-DD using explicit Asia/Karachi (UTC+5) day boundaries regardless of server TZ
+const parseKarachiBoundary = (value, isEnd = false) => {
+    if (!value) return null;
+    const str = String(value).trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(str)) {
+        const [y, m, d] = str.split('-').map(Number);
+        const utcMs = isEnd
+            ? Date.UTC(y, m - 1, d, 23, 59, 59, 999)
+            : Date.UTC(y, m - 1, d, 0, 0, 0, 0);
+        return new Date(utcMs - PKT_OFFSET_MS);
+    }
+    const parsed = new Date(str);
+    return isNaN(parsed.getTime()) ? null : parsed;
+};
+
 // 8.2 SHOP FINANCIAL SUMMARY (OWNER PROFIT VS WORKER EXPENSES VS OWNER LABOR)
 const getFinancialSummary = catchAsync(async (req, res) => {
     const { startDate, endDate } = req.query;
 
-    let start = null;
-    let end = null;
-    if (startDate) {
-        start = new Date(startDate);
-        if (isNaN(start.getTime())) start = null;
-    }
-    if (endDate) {
-        end = new Date(endDate);
-        if (isNaN(end.getTime())) {
-            end = null;
-        } else if (endDate.length <= 10) {
-            end.setHours(23, 59, 59, 999);
-        }
-    }
+    const start = parseKarachiBoundary(startDate, false);
+    const end = parseKarachiBoundary(endDate, true);
 
     // 1. Workshop & Booked Orders Stats (Non-Cancelled Orders — keeps AdminDashboard suit counts intact)
     const orderQuery = { orderStatus: { $ne: 'Cancelled' } };
@@ -1164,9 +1169,12 @@ const calculateWorkerSalary = catchAsync(async (req, res) => {
         throw new Error('Please provide both start date and end date');
     }
 
-    const start = new Date(startDate);
-    const end = new Date(endDate);
-    end.setHours(23, 59, 59, 999);
+    const start = parseKarachiBoundary(startDate, false);
+    const end = parseKarachiBoundary(endDate, true);
+    if (!start || !end) {
+        res.status(400);
+        throw new Error('Please provide valid start date and end date');
+    }
 
     // Find all Pending ledger entries in date range
     const pendingEntries = await WorkerLedger.find({
@@ -1223,9 +1231,12 @@ const payWorkerSalary = catchAsync(async (req, res) => {
         throw new Error('Please provide both start date and end date');
     }
 
-    const start = new Date(startDate);
-    const end = new Date(endDate);
-    end.setHours(23, 59, 59, 999);
+    const start = parseKarachiBoundary(startDate, false);
+    const end = parseKarachiBoundary(endDate, true);
+    if (!start || !end) {
+        res.status(400);
+        throw new Error('Please provide valid start date and end date');
+    }
 
     const worker = await Worker.findById(workerId);
     if (!worker) {

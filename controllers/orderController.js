@@ -188,7 +188,8 @@ const createOrder = catchAsync(async (req, res) => {
                                     amount: advancePaid,
                                     method: paymentMethod,
                                     source: 'booking',
-                                    date: bookingDate,
+                                    // Record actual collection time so backdated bookings don't shift today's cash report
+                                    date: new Date(),
                                     note: `Advance paid at booking for order #BT-${nextOrderNumber}`
                                 }
                             ],
@@ -300,6 +301,7 @@ const getAllOrders = catchAsync(async (req, res) => {
         todayAdvanceResult, 
         todayDeliveryResult,
         todaySettlementResult,
+        todayRefundResult,
         receivablesResult,
         partialResult,
         fullyPaidCount,
@@ -320,6 +322,11 @@ const getAllOrders = catchAsync(async (req, res) => {
             { $match: { status: 'active', kind: 'receipt', source: 'settlement', date: { $gte: startOfToday, $lte: endOfToday } } },
             { $group: { _id: null, total: { $sum: '$amount' } } }
         ]),
+        // 2c. Cash refunds issued today (order cancel refunds + credit refunds)
+        Payment.aggregate([
+            { $match: { status: 'active', kind: 'refund', date: { $gte: startOfToday, $lte: endOfToday } } },
+            { $group: { _id: null, total: { $sum: '$amount' } } }
+        ]),
         // 3. Total Outstanding Receivables in shop (from Customer duesBalance)
         Customer.aggregate([
             { $group: { _id: null, total: { $sum: '$duesBalance' } } }
@@ -338,7 +345,8 @@ const getAllOrders = catchAsync(async (req, res) => {
     const todayAdvance = todayAdvanceResult[0]?.total || 0;
     const todayDeliveryCash = todayDeliveryResult[0]?.total || 0;
     const todaySettlementCash = todaySettlementResult[0]?.total || 0;
-    const todayCashCollected = todayAdvance + todayDeliveryCash + todaySettlementCash;
+    const todayRefunds = todayRefundResult[0]?.total || 0;
+    const todayCashCollected = Math.max(0, todayAdvance + todayDeliveryCash + todaySettlementCash - todayRefunds);
     const totalOutstandingBalance = receivablesResult[0]?.total || 0;
     const partialPaidCount = partialResult[0]?.count || 0;
     const partialPaidBalance = partialResult[0]?.balance || 0;
@@ -348,6 +356,7 @@ const getAllOrders = catchAsync(async (req, res) => {
         todayAdvance,
         todayDeliveryCash,
         todaySettlementCash,
+        todayRefunds,
         totalOutstandingBalance,
         partialPaidCount,
         partialPaidBalance,
@@ -840,14 +849,81 @@ const deliverOrder = catchAsync(async (req, res) => {
             let duesCreditCreated = 0;
 
             if (numDues > 0) {
-                if (duesAllocations && Array.isArray(duesAllocations) && duesAllocations.length > 0) {
-                    const sum = duesAllocations.reduce((acc, a) => acc + toMoney(a.amount), 0);
+                if (duesAllocations !== undefined && duesAllocations !== null && !Array.isArray(duesAllocations)) {
+                    throw httpError(400, 'duesAllocations must be an array');
+                }
+                if (Array.isArray(duesAllocations) && duesAllocations.length > 0) {
+                    const sum = duesAllocations.reduce((acc, a) => acc + toMoney(a.amount, 'Allocation amount'), 0);
                     if (Math.abs(sum - numDues) > 0.01) {
                         throw httpError(400, 'Explicit duesAllocations sum does not match duesReceived');
                     }
+
+                    // Validate every allocation before creating any payments
+                    let remainingOpeningDue = state.openingDue;
+                    const remainingOrderDue = new Map(
+                        state.orders.map((o) => [o.orderId, { balanceAmount: o.balanceAmount, delivered: o.delivered }])
+                    );
+                    const rawOrderMap = new Map(rawOrders.map((o) => [String(o._id), o]));
+                    const validatedAllocs = [];
+
                     for (const alloc of duesAllocations) {
-                        const aAmt = toMoney(alloc.amount);
-                        if (aAmt <= 0) continue;
+                        const aAmt = toMoney(alloc.amount, 'Allocation amount');
+                        if (aAmt <= 0) {
+                            throw httpError(400, 'Each duesAllocation amount must be greater than zero');
+                        }
+                        const applyTo = alloc.applyTo || (alloc.orderId ? 'order' : null);
+                        if (applyTo !== 'opening' && applyTo !== 'order') {
+                            throw httpError(400, 'Each duesAllocation must specify applyTo as "opening" or "order"');
+                        }
+
+                        if (applyTo === 'opening') {
+                            if (aAmt > remainingOpeningDue + 0.005) {
+                                throw httpError(
+                                    400,
+                                    `Dues allocation (Rs ${aAmt}) exceeds remaining opening due (Rs ${round2(remainingOpeningDue)})`
+                                );
+                            }
+                            remainingOpeningDue = round2(remainingOpeningDue - aAmt);
+                            validatedAllocs.push({ applyTo: 'opening', amount: aAmt });
+                        } else {
+                            if (!alloc.orderId || !mongoose.Types.ObjectId.isValid(alloc.orderId)) {
+                                throw httpError(400, 'Valid orderId is required for order dues allocation');
+                            }
+                            const targetId = String(alloc.orderId);
+                            if (targetId === String(order._id)) {
+                                throw httpError(
+                                    400,
+                                    'Dues allocation cannot target the current order being delivered; use billReceived instead'
+                                );
+                            }
+                            const targetRaw = rawOrderMap.get(targetId);
+                            const targetState = remainingOrderDue.get(targetId);
+                            if (!targetRaw || !targetState) {
+                                throw httpError(400, `Order ${targetId} does not belong to this customer`);
+                            }
+                            if (targetRaw.orderStatus === 'Cancelled') {
+                                throw httpError(400, `Cannot allocate dues to cancelled order #BT-${targetRaw.orderNumber}`);
+                            }
+                            if (!targetState.delivered) {
+                                throw httpError(400, `Cannot allocate dues to undelivered order #BT-${targetRaw.orderNumber}`);
+                            }
+                            if (aAmt > targetState.balanceAmount + 0.005) {
+                                throw httpError(
+                                    400,
+                                    `Dues allocation (Rs ${aAmt}) exceeds balance (Rs ${targetState.balanceAmount}) for order #BT-${targetRaw.orderNumber}`
+                                );
+                            }
+                            targetState.balanceAmount = round2(targetState.balanceAmount - aAmt);
+                            validatedAllocs.push({
+                                applyTo: 'order',
+                                orderId: targetRaw._id,
+                                orderNumber: targetRaw.orderNumber,
+                                amount: aAmt
+                            });
+                        }
+                    }
+
+                    for (const alloc of validatedAllocs) {
                         if (alloc.applyTo === 'opening') {
                             await createPayments(
                                 [
@@ -856,7 +932,7 @@ const deliverOrder = catchAsync(async (req, res) => {
                                         order: null,
                                         kind: 'receipt',
                                         applyTo: 'opening',
-                                        amount: aAmt,
+                                        amount: alloc.amount,
                                         method: paymentMethod,
                                         source: 'delivery',
                                         date: now,
@@ -866,7 +942,7 @@ const deliverOrder = catchAsync(async (req, res) => {
                                 { user: req.user },
                                 session
                             );
-                            duesAllocationsMade.push({ applyTo: 'opening', amount: aAmt });
+                            duesAllocationsMade.push({ applyTo: 'opening', amount: alloc.amount });
                         } else {
                             await createPayments(
                                 [
@@ -875,11 +951,11 @@ const deliverOrder = catchAsync(async (req, res) => {
                                         order: alloc.orderId,
                                         kind: 'receipt',
                                         applyTo: 'order',
-                                        amount: aAmt,
+                                        amount: alloc.amount,
                                         method: paymentMethod,
                                         source: 'delivery',
                                         date: now,
-                                        note: note || `Dues payment for order ${alloc.orderId} at delivery`
+                                        note: note || `Dues payment for order #BT-${alloc.orderNumber} at delivery`
                                     }
                                 ],
                                 { user: req.user },
@@ -889,7 +965,7 @@ const deliverOrder = catchAsync(async (req, res) => {
                                 applyTo: 'order',
                                 orderId: alloc.orderId,
                                 orderNumber: alloc.orderNumber,
-                                amount: aAmt
+                                amount: alloc.amount
                             });
                         }
                     }
