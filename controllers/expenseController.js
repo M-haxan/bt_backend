@@ -3,6 +3,9 @@ const SupplierLedger = require('../models/SupplierLedger');
 const Expense = require('../models/Expense');
 const catchAsync = require('../middleware/asyncHandler');
 const escapeRegex = require('../utils/escapeRegex');
+const httpError = require('../utils/httpError');
+const { runInTransaction } = require('../utils/withTransaction');
+const { withIdempotency } = require('../services/accountingService');
 
 // 1. Create Supplier
 const createSupplier = catchAsync(async (req, res) => {
@@ -181,6 +184,7 @@ const addSupplierPurchase = catchAsync(async (req, res) => {
         type: 'purchase',
         amount: purchaseAmount,
         paidAmount: isPaidNow ? purchaseAmount : 0,
+        paidAtPurchase: isPaidNow ? purchaseAmount : 0,
         paymentStatus: isPaidNow ? 'Paid' : 'Unpaid',
         paymentMethod: paymentMethod || (isPaidNow ? 'Cash' : 'Credit'),
         notes: notes || ''
@@ -221,15 +225,7 @@ const addSupplierPurchase = catchAsync(async (req, res) => {
 // 5. Settle / Pay Supplier (Supplier ko paise diye)
 const settleSupplierPayment = catchAsync(async (req, res) => {
     const { id } = req.params;
-    const { amount, paymentMethod, notes, date } = req.body;
-
-    const supplier = await Supplier.findById(id);
-    if (!supplier) {
-        return res.status(404).json({
-            success: false,
-            message: 'Supplier not found'
-        });
-    }
+    const { amount, paymentMethod, notes, date, idempotencyKey } = req.body;
 
     const payAmount = Number(amount);
     if (isNaN(payAmount) || payAmount <= 0) {
@@ -239,93 +235,99 @@ const settleSupplierPayment = catchAsync(async (req, res) => {
         });
     }
 
-    const currentPayable = Number(supplier.balancePayable) || 0;
-    if (currentPayable <= 0) {
-        return res.status(400).json({
-            success: false,
-            message: `No payable balance remaining for ${supplier.shopName}`
-        });
-    }
-    if (payAmount > currentPayable) {
-        return res.status(400).json({
-            success: false,
-            message: `Payment amount (Rs ${payAmount.toLocaleString()}) cannot exceed payable balance (Rs ${currentPayable.toLocaleString()})`
-        });
-    }
+    // One transaction + idempotency key: a double click can never pay the supplier twice
+    const result = await runInTransaction((session) =>
+        withIdempotency(idempotencyKey, `supplier:pay:${id}`, async () => {
+            const supplier = await Supplier.findById(id).session(session);
+            if (!supplier) {
+                throw httpError(404, 'Supplier not found');
+            }
 
-    // 1. Create Payment Ledger Entry
-    const paymentDate = date ? new Date(date) : new Date();
-    const paymentEntry = await SupplierLedger.create({
-        supplier: id,
-        date: paymentDate,
-        itemDetails: `Payment settlement to ${supplier.shopName}`,
-        type: 'payment',
-        amount: payAmount,
-        paymentStatus: 'Paid',
-        paymentMethod: paymentMethod || 'Cash',
-        notes: notes || 'Supplier Khata balance settlement'
-    });
+            const currentPayable = Number(supplier.balancePayable) || 0;
+            if (currentPayable <= 0) {
+                throw httpError(400, `No payable balance remaining for ${supplier.shopName}`);
+            }
+            if (payAmount > currentPayable) {
+                throw httpError(400, `Payment amount (Rs ${payAmount.toLocaleString()}) cannot exceed payable balance (Rs ${currentPayable.toLocaleString()})`);
+            }
 
-    // 2. Mark previous unpaid/partial purchases as Paid/Settled (FIFO using remaining due)
-    let remainingToSettle = payAmount;
-    const unpaidPurchases = await SupplierLedger.find({
-        supplier: id,
-        type: 'purchase',
-        paymentStatus: { $in: ['Unpaid', 'Partial'] }
-    }).sort({ date: 1, createdAt: 1 });
+            // 1. Create Payment Ledger Entry
+            const paymentDate = date ? new Date(date) : new Date();
+            const [paymentEntry] = await SupplierLedger.create([{
+                supplier: id,
+                date: paymentDate,
+                itemDetails: `Payment settlement to ${supplier.shopName}`,
+                type: 'payment',
+                amount: payAmount,
+                paymentStatus: 'Paid',
+                paymentMethod: paymentMethod || 'Cash',
+                notes: notes || 'Supplier Khata balance settlement'
+            }], { session });
 
-    for (const purchase of unpaidPurchases) {
-        if (remainingToSettle <= 0) break;
-        const alreadyPaid = Number(purchase.paidAmount) || 0;
-        const dueOnPurchase = Math.max(0, purchase.amount - alreadyPaid);
+            // 2. Mark previous unpaid/partial purchases as Paid/Settled (FIFO using remaining due)
+            let remainingToSettle = payAmount;
+            const unpaidPurchases = await SupplierLedger.find({
+                supplier: id,
+                type: 'purchase',
+                paymentStatus: { $in: ['Unpaid', 'Partial'] }
+            }).sort({ date: 1, createdAt: 1 }).session(session);
 
-        if (dueOnPurchase <= 0) {
-            purchase.paidAmount = purchase.amount;
-            purchase.paymentStatus = 'Paid';
-            await purchase.save();
-            continue;
-        }
+            for (const purchase of unpaidPurchases) {
+                if (remainingToSettle <= 0) break;
+                const alreadyPaid = Number(purchase.paidAmount) || 0;
+                const dueOnPurchase = Math.max(0, purchase.amount - alreadyPaid);
 
-        if (remainingToSettle >= dueOnPurchase) {
-            purchase.paidAmount = purchase.amount;
-            purchase.paymentStatus = 'Paid';
-            remainingToSettle -= dueOnPurchase;
-            await purchase.save();
-        } else {
-            purchase.paidAmount = alreadyPaid + remainingToSettle;
-            purchase.paymentStatus = 'Partial';
-            remainingToSettle = 0;
-            await purchase.save();
-        }
-    }
+                if (dueOnPurchase <= 0) {
+                    purchase.paidAmount = purchase.amount;
+                    purchase.paymentStatus = 'Paid';
+                    await purchase.save({ session });
+                    continue;
+                }
 
-    // 3. Update Supplier overall balances
-    supplier.totalPaid += payAmount;
-    supplier.balancePayable = Math.max(0, currentPayable - payAmount);
-    await supplier.save();
+                if (remainingToSettle >= dueOnPurchase) {
+                    purchase.paidAmount = purchase.amount;
+                    purchase.paymentStatus = 'Paid';
+                    remainingToSettle -= dueOnPurchase;
+                    await purchase.save({ session });
+                } else {
+                    purchase.paidAmount = alreadyPaid + remainingToSettle;
+                    purchase.paymentStatus = 'Partial';
+                    remainingToSettle = 0;
+                    await purchase.save({ session });
+                }
+            }
 
-    // If total payable is now 0, mark any leftover legacy Partial/Unpaid entries as Paid
-    if (supplier.balancePayable === 0) {
-        const leftoverPurchases = await SupplierLedger.find({
-            supplier: id,
-            type: 'purchase',
-            paymentStatus: { $in: ['Unpaid', 'Partial'] }
-        });
-        for (const lp of leftoverPurchases) {
-            lp.paidAmount = lp.amount;
-            lp.paymentStatus = 'Paid';
-            await lp.save();
-        }
-    }
+            // 3. Update Supplier overall balances
+            supplier.totalPaid += payAmount;
+            supplier.balancePayable = Math.max(0, currentPayable - payAmount);
+            await supplier.save({ session });
 
-    res.status(200).json({
-        success: true,
-        message: `Rs ${payAmount} paid to ${supplier.shopName} successfully`,
-        data: {
-            paymentEntry,
-            supplier
-        }
-    });
+            // If total payable is now 0, mark any leftover legacy Partial/Unpaid entries as Paid
+            if (supplier.balancePayable === 0) {
+                const leftoverPurchases = await SupplierLedger.find({
+                    supplier: id,
+                    type: 'purchase',
+                    paymentStatus: { $in: ['Unpaid', 'Partial'] }
+                }).session(session);
+                for (const lp of leftoverPurchases) {
+                    lp.paidAmount = lp.amount;
+                    lp.paymentStatus = 'Paid';
+                    await lp.save({ session });
+                }
+            }
+
+            return {
+                success: true,
+                message: `Rs ${payAmount} paid to ${supplier.shopName} successfully`,
+                data: {
+                    paymentEntry,
+                    supplier
+                }
+            };
+        }, session)
+    );
+
+    res.status(200).json(result);
 });
 
 // 6. Delete Supplier

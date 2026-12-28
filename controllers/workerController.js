@@ -12,6 +12,11 @@ const { getImageMetadata, deleteUploadedImage } = require('../config/cloudinary'
 const { validatePassword } = require('./authController');
 const { revokeSessions } = require('../utils/authTokens');
 const escapeRegex = require('../utils/escapeRegex');
+const httpError = require('../utils/httpError');
+const { runInTransaction } = require('../utils/withTransaction');
+const { toCoreOrder } = require('../services/accountingService');
+const { deliveriesOf } = require('../services/accountingCore');
+const { sumDelivered } = require('../utils/orderDelivery');
 
 // 1. CREATE WORKER
 const createWorker = catchAsync(async (req, res) => {
@@ -167,7 +172,8 @@ const updateWorker = catchAsync(async (req, res) => {
         throw new Error('Worker not found');
     }
 
-    const { name, phone, password, perSuitWage, advanceAmount, address, specialization, isActive, canCreateOrder, canDeliverOrder } = req.body;
+    // advanceAmount is not editable here: it only changes through ledger entries (addWorkerAdvance)
+    const { name, phone, password, perSuitWage, address, specialization, isActive, canCreateOrder, canDeliverOrder } = req.body;
    const wasActive = worker.isActive;
     let shouldRevokeSessions = false;
     // If the worker was just deactivated, invalidate any existing tokens too,
@@ -189,7 +195,6 @@ const updateWorker = catchAsync(async (req, res) => {
         worker.phone = cleanPhone;
     }
     worker.perSuitWage = perSuitWage !== undefined ? Number(perSuitWage) : worker.perSuitWage;
-    worker.advanceAmount = advanceAmount !== undefined ? Number(advanceAmount) : worker.advanceAmount;
     worker.address = address !== undefined ? address : worker.address;
     worker.specialization = specialization !== undefined ? specialization : worker.specialization;
     worker.isActive = isActive !== undefined ? (isActive === 'true' || isActive === true) : worker.isActive;
@@ -232,6 +237,11 @@ const deleteWorker = catchAsync(async (req, res) => {
     if (!worker) {
         res.status(404);
         throw new Error('Worker not found');
+    }
+
+    const pendingEntries = await WorkerLedger.countDocuments({ worker: worker._id, status: 'Pending' });
+    if (pendingEntries > 0) {
+        throw httpError(400, `Cannot delete ${worker.name}: ${pendingEntries} wage/advance entries are still pending. Settle them first, or mark this worker inactive.`);
     }
 
     if (worker.profileImage && worker.profileImage.public_id) {
@@ -280,9 +290,8 @@ const getWorkerDashboard = catchAsync(async (req, res) => {
             if (isAssigned) {
                 const suitNum = suit.suitNumber || (order.orderNumber ? `BT-${order.orderNumber}-${index + 1}` : `BT-${index + 1}`);
                 const wearerObj = suit.wearer || order.customer;
-                const measurementsList = (suit.wearer && suit.wearer.measurements && suit.wearer.measurements.length > 0)
-                    ? suit.wearer.measurements
-                    : (order.customer?.measurements || []);
+                // A family member without a size must show no size, never the head's
+                const measurementsList = wearerObj?.measurements || [];
                 const prefsObj = (suit.wearer && suit.wearer.stitchingPreferences)
                     ? suit.wearer.stitchingPreferences
                     : (order.customer?.stitchingPreferences || {});
@@ -573,10 +582,19 @@ const adminRejectSuit = catchAsync(async (req, res) => {
         throw new Error('Order not found');
     }
 
+    // Same lock as approval: a suit rejected here could never be approved again, so its wage would be lost
+    if (['Delivered', 'Cancelled'].includes(order.orderStatus)) {
+        throw httpError(400, `${order.orderStatus} orders are locked. The suit cannot be sent for rework.`);
+    }
+
     const suit = order.suits.id(suitId);
     if (!suit) {
         res.status(404);
         throw new Error('Suit not found inside the order');
+    }
+
+    if (suit.deliveredAt) {
+        throw httpError(400, 'This suit is already delivered. It cannot be sent for rework.');
     }
 
     suit.stitchingStatus = 'Rework Required';
@@ -655,6 +673,10 @@ const adminAssignStage = catchAsync(async (req, res) => {
     if (!suit) {
         res.status(404);
         throw new Error('Suit not found');
+    }
+
+    if (suit.deliveredAt) {
+        throw httpError(400, 'This suit is already delivered. Karigar assignment cannot be changed.');
     }
 
     const targetStage = stage || 'stitching';
@@ -805,7 +827,6 @@ const getFinancialSummary = catchAsync(async (req, res) => {
     }
     const orders = await Order.find(orderQuery);
     
-    let totalOrderAdvance = 0;
     let totalSuitsCount = 0;
     
     let ownerStitchedCount = 0;
@@ -815,9 +836,6 @@ const getFinancialSummary = catchAsync(async (req, res) => {
     let reworkCount = 0;
 
     orders.forEach(order => {
-        const paid = order.paidAmount != null ? Number(order.paidAmount) : Number(order.advancePaid || 0);
-        totalOrderAdvance += paid;
-
         if (order.suits && order.suits.length > 0) {
             order.suits.forEach(suit => {
                 totalSuitsCount++;
@@ -849,27 +867,25 @@ const getFinancialSummary = catchAsync(async (req, res) => {
         }
     });
 
-    // 1b. Realized Revenue (ONLY Delivered orders, filtered by delivery date — matches Customer Khata)
-    const allDeliveredOrders = await Order.find({ orderStatus: 'Delivered' }).lean();
-    const periodDeliveredOrders = allDeliveredOrders.filter((order) => {
+    // 1b. Realized Revenue: each suit counts on the day it was handed over — matches Customer Khata
+    const inPeriod = (date) => {
         if (!start && !end) return true;
-        const effDate = new Date(
-            order.deliveredAt || order.receivedAtDelivery?.date || order.updatedAt || order.createdAt
-        );
-        if (isNaN(effDate.getTime())) return false;
-        if (start && effDate < start) return false;
-        if (end && effDate > end) return false;
-        return true;
-    });
+        const d = new Date(date);
+        return !isNaN(d.getTime()) && !(start && d < start) && !(end && d > end);
+    };
+    const handedOverOrders = await Order.find({
+        orderStatus: { $ne: 'Cancelled' },
+        $or: [{ orderStatus: 'Delivered' }, { 'deliveries.0': { $exists: true } }]
+    }).lean();
 
     let totalRevenue = 0;
-    periodDeliveredOrders.forEach((order) => {
-        const net = order.netAmount != null
-            ? Number(order.netAmount)
-            : (Number(order.totalAmount || 0) - Number(order.discountAmount || 0));
-        totalRevenue += net;
+    let deliveredOrdersCount = 0;
+    handedOverOrders.map(toCoreOrder).forEach((order) => {
+        const inRange = deliveriesOf(order).filter((d) => inPeriod(d.date));
+        if (inRange.length === 0) return;
+        deliveredOrdersCount++;
+        inRange.forEach((d) => { totalRevenue += d.amount; });
     });
-    const deliveredOrdersCount = periodDeliveredOrders.length;
 
     // 1c. Live Customer Receivables (Delivered order dues + legacy opening dues = sum of Customer.duesBalance)
     const customerDuesAgg = await Customer.aggregate([
@@ -889,13 +905,16 @@ const getFinancialSummary = catchAsync(async (req, res) => {
             ? Number(order.netAmount)
             : (Number(order.totalAmount || 0) - Number(order.discountAmount || 0));
         const paid = order.paidAmount != null ? Number(order.paidAmount) : Number(order.advancePaid || 0);
-        pipelineTotalValue += net;
-        pipelineAdvancePaid += paid;
-        pipelineRemaining += Math.max(0, net - paid);
+        // Suits already handed over are in Revenue / Receivable, not here
+        const handedOver = sumDelivered(order);
+        const openValue = net - handedOver;
+        const openPaid = Math.max(0, paid - handedOver);
+        pipelineTotalValue += openValue;
+        pipelineAdvancePaid += openPaid;
+        pipelineRemaining += Math.max(0, openValue - openPaid);
     });
 
     // Cash receiving (Advance + delivery + counter collections - active cash only)
-    let totalAdvanceReceived = 0;
     const basePaymentQuery = {
         status: 'active',
         kind: { $in: ['receipt', 'refund'] }
@@ -913,17 +932,7 @@ const getFinancialSummary = catchAsync(async (req, res) => {
         else if (p.kind === 'refund') cashNet -= (p.amount || 0);
     });
 
-    const periodPaymentDocsCount = await Payment.countDocuments(
-        (start || end) ? {
-            date: { ...(start ? { $gte: start } : {}), ...(end ? { $lte: end } : {}) }
-        } : {}
-    );
-
-    if (periodPaymentDocsCount > 0) {
-        totalAdvanceReceived = Math.max(0, cashNet);
-    } else {
-        totalAdvanceReceived = totalOrderAdvance;
-    }
+    const totalAdvanceReceived = Math.max(0, cashNet);
 
     // 2. Worker Ledgers Financials (Expenses)
     const workerLedgerQuery = {};
@@ -951,6 +960,26 @@ const getFinancialSummary = catchAsync(async (req, res) => {
     let totalAdvancesGiven = 0;
     advanceLedgers.forEach(entry => {
         totalAdvancesGiven += entry.amount;
+    });
+
+    // 2b. Live karigar payable (not limited to the period): unpaid wages minus pending advances,
+    // worked out per karigar so one karigar's extra advance never hides what another is owed.
+    const pendingByWorker = await WorkerLedger.aggregate([
+        { $match: { status: 'Pending' } },
+        {
+            $group: {
+                _id: '$worker',
+                net: { $sum: { $cond: [{ $eq: ['$type', 'suit'] }, '$amount', { $multiply: ['$amount', -1] }] } }
+            }
+        },
+        { $lookup: { from: Worker.collection.name, localField: '_id', foreignField: '_id', as: 'worker' } },
+        { $match: { 'worker.0': { $exists: true } } }
+    ]);
+    let totalWorkerNetPayable = 0;
+    let totalWorkerAdvanceOutstanding = 0;
+    pendingByWorker.forEach(({ net }) => {
+        if (net > 0) totalWorkerNetPayable += net;
+        else totalWorkerAdvanceOutstanding -= net;
     });
 
     // 3. Direct Shop Expenses & Material Expenses (Exclude duplicate vendor settlement payments)
@@ -1036,7 +1065,9 @@ const getFinancialSummary = catchAsync(async (req, res) => {
         workerExpenses: {
             totalWorkerWagesIncurred,
             totalWorkerWagesPaid,
-            totalWorkerWagesPending, // Abhi Denay Hain (Workers)
+            totalWorkerWagesPending, // Unpaid wages earned in this period (before advances)
+            totalWorkerNetPayable, // Abhi Denay Hain (Workers), live, after advances
+            totalWorkerAdvanceOutstanding, // Live advance not yet covered by wages
             totalAdvancesGiven
         },
         supplierExpenses: {
@@ -1159,6 +1190,17 @@ const addWorkerAdvance = catchAsync(async (req, res) => {
     });
 });
 
+// Pending entries a salary settles: suits earned inside the period, plus EVERY advance still
+// pending up to its end. An older advance is still owed, so it must not be skipped.
+const pendingSalaryFilter = (workerId, start, end) => ({
+    worker: workerId,
+    status: 'Pending',
+    $or: [
+        { type: 'suit', date: { $gte: start, $lte: end } },
+        { type: 'advance', date: { $lte: end } }
+    ]
+});
+
 // 11. CALCULATE WORKER SALARY (DRY RUN)
 const calculateWorkerSalary = catchAsync(async (req, res) => {
     const workerId = req.params.id;
@@ -1176,12 +1218,7 @@ const calculateWorkerSalary = catchAsync(async (req, res) => {
         throw new Error('Please provide valid start date and end date');
     }
 
-    // Find all Pending ledger entries in date range
-    const pendingEntries = await WorkerLedger.find({
-        worker: workerId,
-        status: 'Pending',
-        date: { $gte: start, $lte: end }
-    }).sort({ date: 1 });
+    const pendingEntries = await WorkerLedger.find(pendingSalaryFilter(workerId, start, end)).sort({ date: 1 });
 
     let totalEarned = 0;
     let totalAdvance = 0;
@@ -1238,100 +1275,101 @@ const payWorkerSalary = catchAsync(async (req, res) => {
         throw new Error('Please provide valid start date and end date');
     }
 
-    const worker = await Worker.findById(workerId);
-    if (!worker) {
-        res.status(404);
-        throw new Error('Worker not found');
-    }
-
-    // Get pending entries in range
-    const pendingEntries = await WorkerLedger.find({
-        worker: workerId,
-        status: 'Pending',
-        date: { $gte: start, $lte: end }
-    });
-
-    if (pendingEntries.length === 0) {
-        res.status(400);
-        throw new Error('No pending ledger entries found in this date range');
-    }
-
-    let totalEarned = 0;
-    let totalAdvance = 0;
-
-    pendingEntries.forEach(entry => {
-        if (entry.type === 'suit') {
-            totalEarned += entry.amount;
-        } else if (entry.type === 'advance') {
-            totalAdvance += entry.amount;
+    // One transaction: two simultaneous requests can never pay the same entries twice
+    const result = await runInTransaction(async (session) => {
+        const worker = await Worker.findById(workerId).session(session);
+        if (!worker) {
+            throw httpError(404, 'Worker not found');
         }
-    });
 
-    if (totalEarned <= 0 && totalAdvance > 0) {
-        res.status(400);
-        throw new Error('No pending suit earnings found in this date range to deduct advance from');
-    }
+        const pendingEntries = await WorkerLedger.find(pendingSalaryFilter(workerId, start, end)).session(session);
 
-    const deductedAdvance = totalAdvance > 0
-        ? Math.min(Math.max(0, totalEarned), totalAdvance)
-        : totalAdvance;
-    const carryForwardAdvance = totalAdvance > 0
-        ? Math.max(0, totalAdvance - deductedAdvance)
-        : 0;
-    const netPaid = Math.max(0, totalEarned - deductedAdvance);
+        if (pendingEntries.length === 0) {
+            throw httpError(400, 'No pending ledger entries found in this date range');
+        }
 
-    const autoCarryNote = carryForwardAdvance > 0
-        ? `Advance Rs ${deductedAdvance.toLocaleString()} deducted; Rs ${carryForwardAdvance.toLocaleString()} carried forward`
-        : '';
-    const finalNotes = [notes, autoCarryNote].filter(Boolean).join(' | ');
+        let totalEarned = 0;
+        let totalAdvance = 0;
 
-    // Create Payment history record (records actually deducted advance and non-negative netPaid)
-    const payment = await WorkerPayment.create({
-        worker: workerId,
-        startDate: start,
-        endDate: end,
-        totalEarned,
-        totalAdvance: deductedAdvance,
-        netPaid,
-        notes: finalNotes
-    });
-
-    // Update settled ledger entries status to Paid
-    await WorkerLedger.updateMany(
-        { _id: { $in: pendingEntries.map(e => e._id) } },
-        { status: 'Paid', paymentId: payment._id }
-    );
-
-    // Carry forward unrecovered excess advance as a new Pending entry for the next period
-    let carryForwardEntry = null;
-    if (carryForwardAdvance > 0) {
-        carryForwardEntry = await WorkerLedger.create({
-            worker: workerId,
-            type: 'advance',
-            amount: carryForwardAdvance,
-            description: `Advance Carried Forward (unrecovered from ${start.toLocaleDateString()} - ${end.toLocaleDateString()})`,
-            status: 'Pending',
-            date: new Date(end.getTime() + 1)
+        pendingEntries.forEach(entry => {
+            if (entry.type === 'suit') {
+                totalEarned += entry.amount;
+            } else if (entry.type === 'advance') {
+                totalAdvance += entry.amount;
+            }
         });
-    }
 
-    // Deduct ONLY the recovered portion from worker's running advance balance
-    worker.advanceAmount = Math.max(0, worker.advanceAmount - deductedAdvance);
-    await worker.save();
-
-    res.status(201).json({
-        message: carryForwardAdvance > 0
-            ? `Salary settled. Rs ${carryForwardAdvance.toLocaleString()} advance carried forward.`
-            : 'Salary payment processed successfully',
-        payment,
-        carryForwardAdvance,
-        carryForwardEntry,
-        worker: {
-            _id: worker._id,
-            name: worker.name,
-            advanceAmount: worker.advanceAmount
+        if (totalEarned <= 0 && totalAdvance > 0) {
+            throw httpError(400, 'No pending suit earnings found in this date range to deduct advance from');
         }
+
+        const deductedAdvance = totalAdvance > 0
+            ? Math.min(Math.max(0, totalEarned), totalAdvance)
+            : totalAdvance;
+        const carryForwardAdvance = totalAdvance > 0
+            ? Math.max(0, totalAdvance - deductedAdvance)
+            : 0;
+        const netPaid = Math.max(0, totalEarned - deductedAdvance);
+
+        const autoCarryNote = carryForwardAdvance > 0
+            ? `Advance Rs ${deductedAdvance.toLocaleString()} deducted; Rs ${carryForwardAdvance.toLocaleString()} carried forward`
+            : '';
+        const finalNotes = [notes, autoCarryNote].filter(Boolean).join(' | ');
+
+        // Create Payment history record (records actually deducted advance and non-negative netPaid)
+        const [payment] = await WorkerPayment.create([{
+            worker: workerId,
+            startDate: start,
+            endDate: end,
+            totalEarned,
+            totalAdvance: deductedAdvance,
+            netPaid,
+            notes: finalNotes
+        }], { session });
+
+        // Mark the entries Paid. If another request already paid any of them, undo everything.
+        const settled = await WorkerLedger.updateMany(
+            { _id: { $in: pendingEntries.map(e => e._id) }, status: 'Pending' },
+            { status: 'Paid', paymentId: payment._id },
+            { session }
+        );
+        if (settled.modifiedCount !== pendingEntries.length) {
+            throw httpError(409, 'This salary was already settled by another request. Please refresh.');
+        }
+
+        // Carry forward unrecovered excess advance as a new Pending entry for the next period
+        let carryForwardEntry = null;
+        if (carryForwardAdvance > 0) {
+            [carryForwardEntry] = await WorkerLedger.create([{
+                worker: workerId,
+                type: 'advance',
+                amount: carryForwardAdvance,
+                description: `Advance Carried Forward (unrecovered from ${start.toLocaleDateString()} - ${end.toLocaleDateString()})`,
+                status: 'Pending',
+                date: end
+            }], { session });
+        }
+
+        // Deduct ONLY the recovered portion from worker's running advance balance
+        worker.advanceAmount = Math.max(0, worker.advanceAmount - deductedAdvance);
+        await worker.save({ session });
+
+        return {
+            message: carryForwardAdvance > 0
+                ? `Salary settled. Rs ${carryForwardAdvance.toLocaleString()} advance carried forward.`
+                : 'Salary payment processed successfully',
+            payment,
+            carryForwardAdvance,
+            carryForwardEntry,
+            worker: {
+                _id: worker._id,
+                name: worker.name,
+                advanceAmount: worker.advanceAmount
+            }
+        };
     });
+
+    res.status(201).json(result);
 });
 
 // 13. GET WORKER SALARY PAYMENT HISTORY (Supports DB Pagination)

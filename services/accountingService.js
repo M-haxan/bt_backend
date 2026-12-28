@@ -18,8 +18,24 @@ const toCoreOrder = (orderDoc) => {
         deliveredAt = orderDoc.receivedAtDelivery?.date || orderDoc.updatedAt || orderDoc.createdAt;
     }
 
+    // One statement line per wearer per hand-over, so the head's khata shows whose suit each amount is for
+    const deliveries = [];
+    (orderDoc.deliveries || []).forEach((d) => {
+        const byWearer = new Map();
+        (d.items || []).forEach((it) => {
+            const name = it.wearerName || 'Customer';
+            const key = String(it.wearer || name);
+            const line = byWearer.get(key) || { name, date: new Date(d.date), amount: 0, labels: [] };
+            line.amount = round2(line.amount + it.amount);
+            line.labels.push(it.label);
+            byWearer.set(key, line);
+        });
+        byWearer.forEach(({ labels, name, ...line }) => deliveries.push({ ...line, label: `${name} (${labels.join(', ')})` }));
+    });
+
     return {
         _id: String(orderDoc._id),
+        deliveries,
         netAmount: round2(netAmount),
         status: orderDoc.orderStatus,
         deliveredAt: deliveredAt ? new Date(deliveredAt) : null
@@ -86,6 +102,7 @@ const recalculateCustomer = async (customerId, session = null) => {
             !raw ||
             raw.paidAmount !== stOrder.paidAmount ||
             raw.balanceAmount !== stOrder.balanceAmount ||
+            raw.dueAmount !== stOrder.dueAmount ||
             raw.advancePaid !== newAdvance
         ) {
             bulkOps.push({
@@ -95,6 +112,7 @@ const recalculateCustomer = async (customerId, session = null) => {
                         $set: {
                             paidAmount: stOrder.paidAmount,
                             balanceAmount: stOrder.balanceAmount,
+                            dueAmount: stOrder.dueAmount,
                             advancePaid: newAdvance
                         }
                     }
@@ -157,7 +175,7 @@ const getOpenOrders = (state, orders) => {
     orders.forEach((o) => orderMap.set(String(o._id), o));
 
     return state.orders
-        .filter((o) => o.delivered && o.balanceAmount > EPS)
+        .filter((o) => o.dueAmount > EPS)
         .sort((a, b) => new Date(a.deliveredAt || 0).getTime() - new Date(b.deliveredAt || 0).getTime())
         .map((o) => {
             const raw = orderMap.get(o.orderId);
@@ -169,8 +187,10 @@ const getOpenOrders = (state, orders) => {
                 deliveredAt: o.deliveredAt,
                 netAmount: o.netAmount,
                 paidAmount: o.paidAmount,
-                balanceAmount: o.balanceAmount,
-                due: o.balanceAmount
+                // Payable now. For a partly delivered order this is less than its whole balance.
+                balanceAmount: o.dueAmount,
+                due: o.dueAmount,
+                partlyDelivered: Boolean(raw && raw.orderStatus !== 'Delivered')
             };
         });
 };

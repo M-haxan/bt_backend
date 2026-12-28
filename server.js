@@ -61,6 +61,8 @@ app.use('/api/workers', require('./routes/workerRoutes'));
 app.use('/api/expenses', require('./routes/expenseRoutes'));
 // shop settings routes
 app.use('/api/settings', require('./routes/shopSettingRoutes'));
+// booking calendar / capacity routes
+app.use('/api/capacity', require('./routes/capacityRoutes'));
 // Error handler (after routes)
 app.use(errorHandler);
 

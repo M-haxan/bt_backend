@@ -22,10 +22,20 @@ const time = (d) => new Date(d).getTime();
 //   credit_applied + order/opening : NON-cash: credit pool -> pays that order / opening due
 //   credit_created + order   : NON-cash: order's paid amount -> credit pool (cancel to credit)
 
+// What has been handed over so far: [{ date, amount, label? }].
+// Orders delivered in one go (and all older orders) carry no list: they are one delivery of the full bill.
+const deliveriesOf = (o) => {
+    if (o.status === 'Cancelled') return [];
+    if (o.deliveries && o.deliveries.length > 0) return o.deliveries;
+    return o.status === 'Delivered' ? [{ date: o.deliveredAt, amount: round2(o.netAmount) }] : [];
+};
+const deliveredValueOf = (o) =>
+    o.status === 'Delivered' ? round2(o.netAmount) : round2(deliveriesOf(o).reduce((sum, d) => sum + d.amount, 0));
+
 // Mutable running state, used by both computeState and buildStatement
 const newRunning = (customer, orders) => {
     const byOrder = new Map();
-    orders.forEach((o) => byOrder.set(String(o._id), { order: o, paid: 0, delivered: false }));
+    orders.forEach((o) => byOrder.set(String(o._id), { order: o, paid: 0, deliveredValue: 0 }));
     const legacy = round2(customer.legacyBalance || 0);
     return {
         byOrder,
@@ -68,10 +78,14 @@ const orderBalanceOf = (entry) => {
     return Math.max(0, round2(round2(o.netAmount) - round2(entry.paid)));
 };
 
+// Only handed-over suits are owed. Money beyond that stays on the order for its next suits.
+const orderDueOf = (entry) =>
+    entry.order.status === 'Cancelled' ? 0 : Math.max(0, round2(entry.deliveredValue - round2(entry.paid)));
+
 const snapshot = (st) => {
     const openingDue = Math.max(0, round2(st.legacyDue - st.openingPaid));
     let ordersDue = 0;
-    st.byOrder.forEach((e) => { if (e.delivered) ordersDue += orderBalanceOf(e); });
+    st.byOrder.forEach((e) => { ordersDue += orderDueOf(e); });
     const dues = round2(openingDue + ordersDue);
     const credit = round2(st.credit);
     return { openingDue, dues, credit, khataBalance: round2(dues - credit) };
@@ -80,7 +94,7 @@ const snapshot = (st) => {
 // Current state of one customer
 const computeState = ({ customer, orders, payments }) => {
     const st = newRunning(customer, orders);
-    st.byOrder.forEach((e) => { e.delivered = e.order.status === 'Delivered'; });
+    st.byOrder.forEach((e) => { e.deliveredValue = deliveredValueOf(e.order); });
     payments.filter(isActive).forEach((p) => applyPayment(st, p));
     const snap = snapshot(st);
     const orderStates = [...st.byOrder.values()].map((e) => ({
@@ -88,8 +102,10 @@ const computeState = ({ customer, orders, payments }) => {
         netAmount: round2(e.order.netAmount),
         paidAmount: round2(e.paid),
         balanceAmount: orderBalanceOf(e),
-        delivered: e.delivered,
-        deliveredAt: e.order.deliveredAt || null
+        deliveredValue: e.deliveredValue,
+        dueAmount: orderDueOf(e),
+        delivered: deliveriesOf(e.order).length > 0,
+        deliveredAt: e.order.deliveredAt || deliveriesOf(e.order)[0]?.date || null
     }));
     return { ...snap, orders: orderStates };
 };
@@ -107,16 +123,16 @@ const allocateDues = (amount, state, { preferOrderId = null, excludeOrderId = nu
         }
     };
     const open = state.orders
-        .filter((o) => o.delivered && o.balanceAmount > EPS && o.orderId !== excludeOrderId)
+        .filter((o) => o.dueAmount > EPS && o.orderId !== excludeOrderId)
         .sort((a, b) => time(a.deliveredAt || 0) - time(b.deliveredAt || 0));
 
     if (preferOrderId) {
         const pref = open.find((o) => o.orderId === String(preferOrderId));
-        if (pref) take({ applyTo: 'order', orderId: pref.orderId }, pref.balanceAmount);
+        if (pref) take({ applyTo: 'order', orderId: pref.orderId }, pref.dueAmount);
     }
     if (state.openingDue > EPS) take({ applyTo: 'opening' }, state.openingDue);
     open.forEach((o) => {
-        if (o.orderId !== String(preferOrderId)) take({ applyTo: 'order', orderId: o.orderId }, o.balanceAmount);
+        if (o.orderId !== String(preferOrderId)) take({ applyTo: 'order', orderId: o.orderId }, o.dueAmount);
     });
     return { allocations, leftover: left };
 };
@@ -125,9 +141,9 @@ const allocateDues = (amount, state, { preferOrderId = null, excludeOrderId = nu
 const buildStatement = ({ customer, orders, payments }) => {
     const st = newRunning(customer, orders);
     const events = [];
-    orders
-        .filter((o) => o.status === 'Delivered' && o.deliveredAt)
-        .forEach((o) => events.push({ t: time(o.deliveredAt), rank: 0, seq: 0, type: 'delivery', order: o }));
+    orders.forEach((o) => deliveriesOf(o)
+        .filter((d) => d.date)
+        .forEach((d, i) => events.push({ t: time(d.date), rank: 0, seq: i, type: 'delivery', order: o, delivery: d })));
     payments.filter(isActive).forEach((p) =>
         events.push({ t: time(p.date), rank: 1, seq: p.seq || 0, type: 'payment', payment: p }));
     events.sort((a, b) => a.t - b.t || a.rank - b.rank || a.seq - b.seq);
@@ -139,16 +155,18 @@ const buildStatement = ({ customer, orders, payments }) => {
     }
     events.forEach((ev) => {
         if (ev.type === 'delivery') {
-            st.byOrder.get(String(ev.order._id)).delivered = true;
+            st.byOrder.get(String(ev.order._id)).deliveredValue += ev.delivery.amount;
         } else {
             applyPayment(st, ev.payment);
         }
         const now = snapshot(st).khataBalance;
         entries.push({
-            date: ev.type === 'delivery' ? ev.order.deliveredAt : ev.payment.date,
+            date: ev.type === 'delivery' ? ev.delivery.date : ev.payment.date,
             type: ev.type === 'delivery' ? 'delivery' : `${ev.payment.kind}:${ev.payment.applyTo}`,
             orderId: ev.type === 'delivery' ? String(ev.order._id) : (ev.payment.order ? String(ev.payment.order) : null),
-            amount: ev.type === 'delivery' ? round2(ev.order.netAmount) : round2(ev.payment.amount),
+            paymentId: ev.type === 'delivery' || !ev.payment._id ? null : String(ev.payment._id),
+            label: ev.type === 'delivery' ? ev.delivery.label || null : null,
+            amount: ev.type === 'delivery' ? round2(ev.delivery.amount) : round2(ev.payment.amount),
             delta: round2(now - prev),
             balance: now
         });
@@ -157,5 +175,5 @@ const buildStatement = ({ customer, orders, payments }) => {
     return { entries, finalBalance: prev };
 };
 
-module.exports = { round2, EPS, computeState, allocateDues, buildStatement };
+module.exports = { round2, EPS, deliveriesOf, computeState, allocateDues, buildStatement };
 

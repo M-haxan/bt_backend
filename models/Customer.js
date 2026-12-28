@@ -12,10 +12,28 @@ const customerSchema = new mongoose.Schema({
         required: true,
         trim: true
     },
+    // A family member may have no number of their own: the family head's number is used
     phone: {
         type: String,
-        required: true,
+        required: function () { return !this.familyHead; },
         trim: true
+    },
+    // Family group: members point to the head. Phone, address, orders and khata live on the head.
+    familyHead: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'Customer',
+        default: null,
+        index: true
+    },
+    familyNumber: {
+        type: Number,
+        default: null,
+        index: true
+    },
+    relation: { // relation to the head, e.g. Son
+        type: String,
+        trim: true,
+        default: ''
     },
     whatsapp: {
         type: String,

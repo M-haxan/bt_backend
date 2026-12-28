@@ -30,6 +30,11 @@ const supplierLedgerSchema = new mongoose.Schema({
         default: 0,
         min: [0, 'Paid amount cannot be negative']
     },
+    // Paid on the spot when the goods were bought (later settlements are separate 'payment' entries)
+    paidAtPurchase: {
+        type: Number,
+        min: [0, 'Paid amount cannot be negative']
+    },
     paymentStatus: {
         type: String,
         enum: ['Paid', 'Unpaid', 'Partial'],

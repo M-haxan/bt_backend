@@ -36,6 +36,10 @@ const {
     hasProductionStarted
 } = require('../utils/orderPricing');
 
+const { assertRoomForOrder } = require('../services/capacityService');
+const { getFamilyIds } = require('../services/familyService');
+const { sumDelivered, isPartlyDelivered, labelOf, pendingItems, selectItems, priceDelivery } = require('../utils/orderDelivery');
+
 // Cloudinary helpers import kiye
 const { getImageMetadata, deleteUploadedImage } = require('../config/cloudinary');
 
@@ -100,6 +104,10 @@ const createOrder = catchAsync(async (req, res) => {
     if (!customerDoc) {
         throw httpError(404, 'Customer not found');
     }
+    if (customerDoc.familyHead) {
+        throw httpError(400, `${customerDoc.name} is a family member. Book the order under the family head and choose ${customerDoc.name} on the suit.`);
+    }
+    const allowedWearers = await getFamilyIds(customerDoc);
 
     const discountPercent = toPercent(req.body.discountPercent);
     if (discountPercent > 0 && !canCustomize) {
@@ -110,11 +118,11 @@ const createOrder = catchAsync(async (req, res) => {
     const catalogue = buildCatalogue(await TailoringService.find({ isActive: { $ne: false } }).lean());
     const imageBySuit = mapUploadedImages(req, rawSuits.length, true);
 
-    const alterations = cleanAlterations(rawAlterations, customer);
+    const alterations = cleanAlterations(rawAlterations, { customerId: customer, allowedWearers });
 
     // Prepare suits without numbers first
     const baseSuits = rawSuits.map((raw, index) => ({
-        ...cleanSuit(raw, { customerId: customer, catalogue, canCustomize }),
+        ...cleanSuit(raw, { customerId: customer, allowedWearers, catalogue, canCustomize }),
         ...(imageBySuit.has(index) ? { fabricImage: imageBySuit.get(index) } : {})
     }));
 
@@ -175,6 +183,7 @@ const createOrder = catchAsync(async (req, res) => {
                         createdBy: actorFrom(req.user)
                     });
 
+                    await assertRoomForOrder({ user: req.user, order: newOrder, session });
                     const created = await newOrder.save({ session });
 
                     if (advancePaid > 0) {
@@ -222,7 +231,7 @@ const createOrder = catchAsync(async (req, res) => {
 
 // 2. READ - Sab Orders Dekhna (Supports DB Pagination, Search, and Status Filter)
 const getAllOrders = catchAsync(async (req, res) => {
-    const { page, limit, search, status } = req.query;
+    const { page, limit, search, status, paymentStatus } = req.query;
     const customerFields = customerFieldsFor(req.user);
 
     let filter = {};
@@ -231,11 +240,24 @@ const getAllOrders = catchAsync(async (req, res) => {
     if (status && status !== 'All') {
         if (status === 'PendingQC') {
             filter['suits.stitchingStatus'] = 'Submitted for Inspection';
+        } else if (status === 'PartlyDelivered') {
+            filter.orderStatus = { $nin: ['Delivered', 'Cancelled'] };
+            filter['deliveries.0'] = { $exists: true };
         } else if (status === 'Active') {
             filter.orderStatus = { $nin: ['Delivered', 'Cancelled'] };
         } else {
             filter.orderStatus = status;
         }
+    }
+
+    // 1b. Payment Status Filter (same rules as the paid / partial / unpaid counts below)
+    const PAYMENT_STATUS_FILTERS = {
+        paid: { balanceAmount: 0 },
+        partial: { balanceAmount: { $gt: 0 }, paidAmount: { $gt: 0 } },
+        unpaid: { balanceAmount: { $gt: 0 }, paidAmount: 0 }
+    };
+    if (Object.hasOwn(PAYMENT_STATUS_FILTERS, String(paymentStatus))) {
+        filter.$and = [{ orderStatus: { $ne: 'Cancelled' } }, PAYMENT_STATUS_FILTERS[paymentStatus]];
     }
 
     // 2. Search Filter (Customer Name/Phone, Order #, Suit #, Wearer, Fabric, Vol, Design)
@@ -261,6 +283,7 @@ const getAllOrders = catchAsync(async (req, res) => {
 
         const searchOr = [
             { customer: { $in: customerIds } },
+            { 'suits.wearer': { $in: customerIds } },
             { 'suits.suitNumber': cleanRegex },
             { 'suits.fabricDetails': regex },
             { 'suits.volumeNo': regex },
@@ -453,9 +476,15 @@ const updateOrder = catchAsync(async (req, res) => {
     if (req.body.customer && String(req.body.customer) !== String(order.customer)) {
         throw httpError(400, 'The customer of an existing order cannot be changed');
     }
+    const beforeEdit = order.toObject();
 
     const catalogue = buildCatalogue(await TailoringService.find({ isActive: { $ne: false } }).lean());
     const replacedImageIds = [];
+
+    // Family members, plus anyone already on this order (they may have left the family since)
+    const allowedWearers = await getFamilyIds(await Customer.findById(order.customer));
+    [...order.suits, ...order.alterations].forEach((item) => item.wearer && allowedWearers.add(String(item.wearer)));
+    const partlyDelivered = isPartlyDelivered(order);
 
     // ---- Suits: MERGE into the existing ones (never replace the whole array) ----
     if (req.body.suits !== undefined) {
@@ -472,6 +501,9 @@ const updateOrder = catchAsync(async (req, res) => {
         // Suits that are not in the request get removed, but ONLY if no work has started on them
         const toRemove = order.suits.filter((s) => !idsInRequest.has(String(s._id)));
         toRemove.forEach((s) => {
+            if (s.deliveredAt) {
+                throw httpError(400, `Suit ${s.suitNumber} is already delivered and cannot be removed.`);
+            }
             if (hasProductionStarted(s)) {
                 throw httpError(400, `Suit ${s.suitNumber} is already in production and cannot be removed. Please refresh the page and try again.`);
             }
@@ -489,7 +521,8 @@ const updateOrder = catchAsync(async (req, res) => {
 
         rawSuits.forEach((raw, index) => {
             const existing = raw && raw._id && mongoose.isValidObjectId(raw._id) ? order.suits.id(raw._id) : null;
-            const cleaned = cleanSuit(raw, { customerId: order.customer, catalogue, canCustomize, existing });
+            if (existing && existing.deliveredAt) return; // handed over: locked
+            const cleaned = cleanSuit(raw, { customerId: order.customer, allowedWearers, catalogue, canCustomize, existing });
             const newImage = imageBySuit.get(index);
 
             if (existing) {
@@ -513,13 +546,25 @@ const updateOrder = catchAsync(async (req, res) => {
     }
 
     if (req.body.alterations !== undefined) {
-        order.alterations = cleanAlterations(parseJsonField(req.body.alterations), order.customer);
+        // Alterations already handed over stay as they are
+        const delivered = order.alterations.filter((a) => a.deliveredAt).map((a) => a.toObject());
+        const deliveredIds = new Set(delivered.map((a) => String(a._id)));
+        const raw = parseJsonField(req.body.alterations);
+        const open = Array.isArray(raw) ? raw.filter((a) => !(a && deliveredIds.has(String(a._id)))) : [];
+        order.alterations = [...delivered, ...cleanAlterations(open, { customerId: order.customer, allowedWearers })];
     }
 
     // ---- Money: always recalculated on the server ----
     let discountPercent = Number(order.discountPercent) || 0;
     if (canCustomize && req.body.discountPercent !== undefined) {
-        discountPercent = toPercent(req.body.discountPercent);
+        const requested = toPercent(req.body.discountPercent);
+        if (partlyDelivered && requested !== discountPercent) {
+            throw httpError(400, 'The discount cannot be changed after some suits have been delivered');
+        }
+        discountPercent = requested;
+    }
+    if (partlyDelivered && pendingItems(order).length === 0) {
+        throw httpError(400, 'All remaining suits cannot be removed here. Use "Cancel remaining suits" instead.');
     }
 
     const { subtotal, discountAmount, discountedSubtotal } = calculateSubtotals({
@@ -534,6 +579,10 @@ const updateOrder = catchAsync(async (req, res) => {
     const netAmount = discountedSubtotal;
     if (netAmount < (Number(order.paidAmount) || 0)) {
         throw httpError(400, 'Order total cannot be lower than the amount already received. Refund first.');
+    }
+
+    if (netAmount < sumDelivered(order)) {
+        throw httpError(400, 'Order total cannot be lower than the value of the suits already delivered');
     }
 
     order.subtotal = subtotal;
@@ -567,6 +616,7 @@ const updateOrder = catchAsync(async (req, res) => {
     }
 
     await runInTransaction(async (session) => {
+        await assertRoomForOrder({ user: req.user, order, previous: beforeEdit, session });
         await order.save({ session });
         await recalculateCustomer(order.customer, session);
     });
@@ -664,6 +714,9 @@ const deleteOrder = catchAsync(async (req, res) => {
     if (order.orderStatus === 'Delivered') {
         throw httpError(400, 'Cannot delete a delivered order. Cancel is also not allowed for delivered orders.');
     }
+    if (isPartlyDelivered(order)) {
+        throw httpError(400, 'Some suits of this order are already delivered. Cancel the remaining suits instead.');
+    }
 
     const paymentsCount = await Payment.countDocuments({ order: order._id });
     if (paymentsCount > 0) {
@@ -748,6 +801,7 @@ const trackOrderPublic = catchAsync(async (req, res) => {
             fabricDetails: s.fabricDetails,
             wearerName: s.wearer?.name || order.customer?.name || 'Wearer',
             stitchingStatus: s.stitchingStatus,
+            deliveredAt: s.deliveredAt,
             volumeNo: s.volumeNo
         }))
     });
@@ -807,6 +861,14 @@ const updateOrderStatus = catchAsync(async (req, res) => {
     res.status(200).json(updated);
 });
 
+// What the customer owes besides this order
+const duesOfOthers = (state, rawOrders, orderId) => [
+    ...(state.openingDue > 0 ? [{ amount: state.openingDue }] : []),
+    ...getOpenOrders(state, rawOrders)
+        .filter((o) => o.orderId !== String(orderId))
+        .map((o) => ({ orderNumber: o.orderNumber, amount: o.balanceAmount }))
+];
+
 // 7.1.1 DELIVER ORDER & SETTLE PAYMENT / PREVIOUS DUES / CREDIT
 const deliverOrder = catchAsync(async (req, res) => {
     const { id } = req.params;
@@ -815,6 +877,8 @@ const deliverOrder = catchAsync(async (req, res) => {
         duesReceived,
         duesAllocations,
         creditToUse,
+        suitIds, // what is handed over now; leave both out for everything that is left
+        alterationIds,
         paymentMethod = 'Cash',
         note = '',
         idempotencyKey,
@@ -839,10 +903,17 @@ const deliverOrder = catchAsync(async (req, res) => {
                 throw httpError(400, 'A cancelled order cannot be delivered');
             }
 
+            const selected = selectItems(order, { suitIds, alterationIds });
+            const delivery = priceDelivery(order, selected);
+            const deliveredValue = round2(sumDelivered(order) + delivery.amount);
+
             const now = new Date();
             const { customer, rawOrders, orders, payments } = await loadAccountData(order.customer, session);
             let state = computeState({ customer, orders, payments });
-            const initialOrderDue = state.orders.find((o) => o.orderId === String(order._id))?.balanceAmount ?? order.balanceAmount;
+            // Payable for this order once these items are handed over, before today's payment
+            const paidBefore = state.orders.find((o) => o.orderId === String(order._id))?.paidAmount || 0;
+            const billDue = Math.max(0, round2(deliveredValue - paidBefore));
+            const previousDues = duesOfOthers(state, rawOrders, order._id);
 
             // 1. DUES: allocate and create payments
             const duesAllocationsMade = [];
@@ -861,7 +932,7 @@ const deliverOrder = catchAsync(async (req, res) => {
                     // Validate every allocation before creating any payments
                     let remainingOpeningDue = state.openingDue;
                     const remainingOrderDue = new Map(
-                        state.orders.map((o) => [o.orderId, { balanceAmount: o.balanceAmount, delivered: o.delivered }])
+                        state.orders.map((o) => [o.orderId, { balanceAmount: o.dueAmount, delivered: o.delivered }])
                     );
                     const rawOrderMap = new Map(rawOrders.map((o) => [String(o._id), o]));
                     const validatedAllocs = [];
@@ -1099,12 +1170,31 @@ const deliverOrder = catchAsync(async (req, res) => {
                 }
             }
 
-            // 4. Set Delivered fields
-            order.orderStatus = 'Delivered';
-            order.deliveredAt = now;
+            // 4. Record the hand-over. The order itself is Delivered only when nothing is left.
+            const wearerIds = selected.map(({ item }) => item.wearer).filter(Boolean);
+            const wearers = await Customer.find({ _id: { $in: wearerIds } }).select('name').session(session).lean();
+            const nameById = new Map(wearers.map((w) => [String(w._id), w.name]));
+            const items = selected.map(({ itemType, item }, i) => ({
+                itemType,
+                itemId: item._id,
+                suitNumber: item.suitNumber || '',
+                label: labelOf(itemType, item),
+                wearer: item.wearer || order.customer,
+                wearerName: nameById.get(String(item.wearer)) || customer.name,
+                amount: delivery.amounts[i]
+            }));
+            selected.forEach(({ item }) => { item.deliveredAt = now; });
+            order.deliveries.push({ date: now, amount: delivery.amount, items, by: actorFrom(req.user).name });
+
+            if (delivery.isFinal) {
+                order.orderStatus = 'Delivered';
+                order.deliveredAt = now;
+            } else if (order.orderStatus === 'Pending') {
+                order.orderStatus = 'In Progress';
+            }
             order.deliveredBy = actorFrom(req.user);
             order.receivedAtDelivery = {
-                amount: numBill,
+                amount: round2((Number(order.receivedAtDelivery?.amount) || 0) + numBill),
                 date: now,
                 paymentMethod: toText(paymentMethod, 30) || 'Cash'
             };
@@ -1120,29 +1210,60 @@ const deliverOrder = catchAsync(async (req, res) => {
                 .populate('customer', customerFieldsFor(req.user))
                 .session(session);
 
+            const orderDueNow = updatedOrder.dueAmount;
+            const remainingItems = pendingItems(updatedOrder).length;
+            const advanceHeld = Math.max(0, round2(updatedOrder.paidAmount - deliveredValue)); // kept for the next suits
+            const creditCreated = round2(duesCreditCreated + billCreditCreated);
+
+            // 6. Keep the slip of this hand-over
+            const slip = {
+                totalBill: updatedOrder.netAmount,
+                paidBefore,
+                creditUsed: numCredit,
+                received: round2(numBill + numDues),
+                duesReceived: numDues,
+                creditCreated,
+                paymentMethod: toText(paymentMethod, 30) || 'Cash',
+                balance: orderDueNow,
+                remainingItems,
+                advanceHeld,
+                previousDues,
+                previousDuesLeft: round2(duesOfOthers(finalAccount, freshOrders, order._id).reduce((sum, d) => sum + d.amount, 0))
+            };
+            const last = updatedOrder.deliveries.length - 1;
+            await Order.updateOne({ _id: order._id }, { $set: { [`deliveries.${last}.slip`]: slip } }, { session });
+            updatedOrder.deliveries[last].slip = slip;
+
             return {
-                message: 'Order delivered',
+                message: delivery.isFinal ? 'Order delivered' : `${selected.length} item(s) delivered, ${remainingItems} still to deliver`,
                 order: updatedOrder,
                 allocations: {
                     bill: {
                         received: numBill,
                         applied: billApplied,
-                        remaining: updatedOrder.balanceAmount
+                        remaining: orderDueNow
                     },
                     dues: duesAllocationsMade,
                     credit: {
                         used: numCredit,
-                        created: round2(duesCreditCreated + billCreditCreated)
+                        created: creditCreated
                     }
                 },
                 deliveryBreakdown: {
-                    billDue: initialOrderDue,
+                    items,
+                    deliveryAmount: delivery.amount,
+                    paidBefore,
+                    isFinal: delivery.isFinal,
+                    remainingItems,
+                    orderBalance: updatedOrder.balanceAmount,
+                    advanceHeld,
+                    billDue,
                     creditUsed: numCredit,
                     billPaidNow: billApplied,
-                    orderUdhaarRemaining: updatedOrder.balanceAmount,
+                    orderUdhaarRemaining: orderDueNow,
                     duesReceived: numDues,
                     duesAllocations: duesAllocationsMade,
-                    creditCreated: round2(duesCreditCreated + billCreditCreated),
+                    creditCreated,
                     newKhataBalance: finalAccount.khataBalance,
                     newDuesBalance: finalAccount.dues,
                     newCreditBalance: finalAccount.credit
@@ -1186,7 +1307,12 @@ const cancelOrder = catchAsync(async (req, res) => {
                 throw httpError(400, 'Order is already cancelled');
             }
 
-            const paidAmt = Number(order.paidAmount) || 0;
+            // Partly delivered: only the suits still with us are cancelled. The delivered ones stay billed,
+            // so only money beyond their value goes back.
+            const closing = isPartlyDelivered(order);
+            const paidAmt = closing
+                ? Math.max(0, round2((Number(order.paidAmount) || 0) - sumDelivered(order)))
+                : Number(order.paidAmount) || 0;
             const mode = refund.mode || 'none';
 
             if (paidAmt > 0) {
@@ -1233,16 +1359,39 @@ const cancelOrder = catchAsync(async (req, res) => {
             }
 
             const previousStatus = order.orderStatus;
-            order.orderStatus = 'Cancelled';
-            order.cancelledAt = new Date();
-            order.cancelledBy = actorFrom(req.user);
+            const wageFilter = { orderId: order._id };
+            if (closing) {
+                const left = pendingItems(order);
+                const wearers = await Customer.find({ _id: { $in: left.map(({ item }) => item.wearer).filter(Boolean) } })
+                    .select('name').session(session).lean();
+                wageFilter.suitId = { $in: left.map(({ item }) => String(item._id)) };
+                order.cancelledItems.push(...left.map(({ itemType, item }) => ({
+                    itemType,
+                    suitNumber: item.suitNumber || '',
+                    label: labelOf(itemType, item),
+                    wearerName: wearers.find((w) => String(w._id) === String(item.wearer))?.name || '',
+                    price: Number(item.price) || 0
+                })));
+                left.forEach(({ itemType, item }) => (itemType === 'suit' ? order.suits : order.alterations).pull(item._id));
+
+                order.netAmount = sumDelivered(order);
+                order.totalAmount = order.netAmount;
+                order.subtotal = round2([...order.suits, ...order.alterations].reduce((sum, i) => sum + (Number(i.price) || 0), 0));
+                order.discountAmount = Math.max(0, round2(order.subtotal - order.netAmount));
+                order.orderStatus = 'Delivered';
+                order.deliveredAt = order.deliveries[order.deliveries.length - 1].date;
+            } else {
+                order.orderStatus = 'Cancelled';
+                order.cancelledAt = new Date();
+                order.cancelledBy = actorFrom(req.user);
+            }
             order.cancelReason = cleanReason;
 
             await order.save({ session });
             const newAccount = await recalculateCustomer(order.customer, session);
 
             // Check wages
-            const wageEntriesCount = await WorkerLedger.countDocuments({ orderId: order._id }).session(session);
+            const wageEntriesCount = await WorkerLedger.countDocuments(wageFilter).session(session);
             const warnings = wageEntriesCount > 0 ? [`Wages for ${wageEntriesCount} suit(s) were already credited and were not reversed.`] : [];
 
             await AuditLog.create(
@@ -1253,7 +1402,7 @@ const cancelOrder = catchAsync(async (req, res) => {
                         entityId: order._id,
                         customer: order.customer,
                         before: { orderStatus: previousStatus, paidAmount: paidAmt },
-                        after: { orderStatus: 'Cancelled', paidAmount: 0 },
+                        after: { orderStatus: order.orderStatus, refunded: paidAmt },
                         reason: cleanReason,
                         by: {
                             userType: req.user?.role || 'admin',
@@ -1270,7 +1419,7 @@ const cancelOrder = catchAsync(async (req, res) => {
                 .session(session);
 
             return {
-                message: 'Order cancelled successfully',
+                message: closing ? 'Remaining suits cancelled' : 'Order cancelled successfully',
                 order: updatedOrder,
                 account: {
                     khataBalance: newAccount.khataBalance,

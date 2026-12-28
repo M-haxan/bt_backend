@@ -28,6 +28,7 @@ const orderSchema = new mongoose.Schema({
             type: mongoose.Schema.Types.ObjectId, 
             ref: 'Customer' 
         },
+        deliveredAt: { type: Date, default: null }, // set when THIS suit is handed over
 
         // Stage 1: Cutting
         cutting: {
@@ -73,7 +74,50 @@ const orderSchema = new mongoose.Schema({
         wearer: { 
             type: mongoose.Schema.Types.ObjectId, 
             ref: 'Customer' 
+        },
+        deliveredAt: { type: Date, default: null }
+    }],
+    // One entry per hand-over. Amounts are frozen here (discount already shared out),
+    // and add up to netAmount once the order is fully delivered.
+    deliveries: [{
+        date: { type: Date, required: true },
+        amount: { type: Number, required: true },
+        items: [{
+            itemType: { type: String, enum: ['suit', 'alteration'] },
+            itemId: { type: mongoose.Schema.Types.ObjectId },
+            suitNumber: { type: String, default: '' },
+            label: { type: String, default: '' },
+            wearer: { type: mongoose.Schema.Types.ObjectId, ref: 'Customer', default: null },
+            wearerName: { type: String, default: '' },
+            amount: { type: Number, default: 0 }
+        }],
+        by: { type: String, default: '' },
+        // The money side of the printed delivery slip, frozen so that the same slip can be printed again
+        slip: {
+            type: new mongoose.Schema({
+                totalBill: Number,
+                paidBefore: Number,
+                creditUsed: Number,
+                received: Number, // cash of that day: for this order and for older dues
+                duesReceived: Number,
+                creditCreated: Number,
+                paymentMethod: String,
+                balance: Number, // still payable for what was delivered
+                remainingItems: Number,
+                advanceHeld: Number,
+                previousDues: [{ _id: false, orderNumber: Number, amount: Number }], // no orderNumber: old opening due
+                previousDuesLeft: Number
+            }, { _id: false }),
+            default: undefined
         }
+    }],
+    // Suits / alterations dropped after a part of the order was already handed over
+    cancelledItems: [{
+        itemType: { type: String },
+        suitNumber: { type: String, default: '' },
+        label: { type: String, default: '' },
+        wearerName: { type: String, default: '' },
+        price: { type: Number, default: 0 }
     }],
     // Itemized services & add-on choices selected for this order
     orderItems: [{
@@ -91,7 +135,8 @@ const orderSchema = new mongoose.Schema({
     totalAmount: { type: Number },
     advancePaid: { type: Number, default: 0 },
     paidAmount: { type: Number, default: 0 },
-    balanceAmount: { type: Number, default: 0 },
+    balanceAmount: { type: Number, default: 0 }, // whole bill - paid
+    dueAmount: { type: Number, default: 0 }, // handed-over value - paid (this is what the khata counts)
     bookingDate: { type: Date, default: Date.now },
     deliveryDate: { type: Date },
     deliveredAt: { type: Date, default: null },

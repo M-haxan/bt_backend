@@ -16,6 +16,9 @@ const {
     refundCustomerCredit,
     getCustomerKhataBalance
 } = require('../controllers/customerController');
+const {
+    getFamily, addFamilyMember, linkFamilyMember, makeIndependent, changeFamilyHead
+} = require('../controllers/familyController');
 const { protect, adminOnly, requirePermission } = require('../middleware/authMiddleware');
 const { upload } = require('../config/cloudinary');
 
@@ -30,6 +33,13 @@ router.get('/:id', protect, requirePermission('canCreateOrder', 'canDeliverOrder
 // Creating customers and saving measurements: only workers allowed to book
 router.post('/', protect, requirePermission('canCreateOrder'), upload.single('profileImage'), createCustomer);
 router.put('/:id/measurements', protect, requirePermission('canCreateOrder'), updateMeasurements);
+
+// Family: booking staff can view a family and add a member; changing who belongs where is admin only
+router.get('/:id/family', protect, requirePermission('canCreateOrder', 'canDeliverOrder'), getFamily);
+router.post('/:id/family/members', protect, requirePermission('canCreateOrder'), addFamilyMember);
+router.post('/:id/family/link', protect, adminOnly, linkFamilyMember);
+router.post('/:id/family/change-head', protect, adminOnly, changeFamilyHead);
+router.post('/:id/family/independent', protect, adminOnly, makeIndependent);
 
 // Money records, full profile, editing, deleting: admin only
 router.get('/:id/profile', protect, adminOnly, getCustomerProfile);

@@ -12,6 +12,7 @@ const { runInTransaction } = require('../utils/withTransaction');
 const { toMoney, round2 } = require('../utils/orderPricing');
 const { Counter, nextSeq } = require('../models/Counter');
 const { computeState, allocateDues, buildStatement } = require('../services/accountingCore');
+const { HEAD_CONTACT_FIELDS } = require('../services/familyService');
 const {
     loadAccountData,
     recalculateCustomer,
@@ -227,6 +228,17 @@ const getCustomers = asyncHandler(async (req, res) => {
             }
         }
 
+        // Family number ("F-101")
+        const familyMatch = cleanSearch.match(/^#?f[-\s]?(\d+)$/i);
+        if (familyMatch) orConditions.push({ familyNumber: Number(familyMatch[1]) });
+
+        // Finding one person of a family brings the whole family
+        const matches = await Customer.find({ $or: orConditions, familyNumber: { $ne: null } }).select('familyHead').lean();
+        if (matches.length > 0) {
+            const headIds = matches.map((m) => m.familyHead || m._id);
+            orConditions.push({ _id: { $in: headIds } }, { familyHead: { $in: headIds } });
+        }
+
         query.$or = orConditions;
     }
 
@@ -241,6 +253,7 @@ const getCustomers = asyncHandler(async (req, res) => {
 
         const customers = await Customer.find(query)
             .select(customerFieldsFor(req.user))
+            .populate('familyHead', HEAD_CONTACT_FIELDS)
             .sort({ createdAt: -1 })
             .skip(skip)
             .limit(pageSize);
@@ -259,6 +272,7 @@ const getCustomers = asyncHandler(async (req, res) => {
     // Otherwise, return full array for non-paginated legacy callers (e.g. dropdowns in Order creation)
        const customers = await Customer.find(query)
         .select(customerFieldsFor(req.user))
+        .populate('familyHead', HEAD_CONTACT_FIELDS)
         .sort({ createdAt: -1 });
     res.status(200).json(customers);
 });
@@ -266,7 +280,8 @@ const getCustomers = asyncHandler(async (req, res) => {
 // 4. GETTING CUSTOMER BY ID
 const getCustomerById = asyncHandler(async (req, res) => {
     const customer = await Customer.findById(req.params.id)
-        .select(customerFieldsFor(req.user));
+        .select(customerFieldsFor(req.user))
+        .populate('familyHead', HEAD_CONTACT_FIELDS);
     if (!customer) {
         res.status(404);
         throw new Error('Customer not found');
@@ -276,7 +291,7 @@ const getCustomerById = asyncHandler(async (req, res) => {
 
 // 5. UPDATING CUSTOMER (With Profile Photo & WhatsApp Update)
 const updateCustomer = asyncHandler(async (req, res) => {
-    let { name, phone, whatsapp, address, city, measurements, pin, cnic, stitchingPreferences } = req.body;
+    let { name, phone, whatsapp, address, city, measurements, pin, cnic, stitchingPreferences, relation } = req.body;
 
     if (typeof measurements === 'string') {
         try {
@@ -327,6 +342,7 @@ const updateCustomer = asyncHandler(async (req, res) => {
     customer.address = address !== undefined ? address : customer.address;
     customer.city = city !== undefined ? city : customer.city;
     customer.cnic = cnic !== undefined ? cnic : customer.cnic;
+    if (relation !== undefined && customer.familyHead) customer.relation = relation;
     if (measurements) customer.measurements = measurements;
     if (stitchingPreferences !== undefined) customer.stitchingPreferences = stitchingPreferences;
     if (pin) customer.pin = pin;
@@ -346,6 +362,13 @@ const deleteCustomer = asyncHandler(async (req, res) => {
     const orderCount = await Order.countDocuments({ customer: customer._id });
     if (orderCount > 0) {
         throw httpError(400, 'Cannot delete customer with existing orders');
+    }
+
+    if (await Customer.exists({ familyHead: customer._id })) {
+        throw httpError(400, 'This customer is a family head. Change the head or make the members independent first.');
+    }
+    if (await Order.exists({ $or: [{ 'suits.wearer': customer._id }, { 'alterations.wearer': customer._id }] })) {
+        throw httpError(400, 'Cannot delete: suits in the family orders are recorded for this person');
     }
 
     const paymentCount = await Payment.countDocuments({ customer: customer._id });
@@ -534,17 +557,7 @@ const formatStatementEntries = (stmt, rawOrders, payments) => {
 
     return stmt.entries.map((e, idx) => {
         const ord = e.orderId ? orderMap.get(String(e.orderId)) : null;
-        const pay =
-            payments.find(
-                (p) =>
-                    p.date &&
-                    new Date(p.date).getTime() === new Date(e.date).getTime() &&
-                    Math.abs(p.amount - e.amount) < 0.01 &&
-                    (!e.orderId || !p.order || String(p.order) === String(e.orderId))
-            ) ||
-            payments.find(
-                (p) => p.date && new Date(p.date).getTime() === new Date(e.date).getTime() && Math.abs(p.amount - e.amount) < 0.01
-            );
+        const pay = e.paymentId ? payments.find((p) => String(p._id) === e.paymentId) : null;
         const orderNumber = ord ? ord.orderNumber : null;
         const receiptNumber = pay ? pay.receiptNumber : null;
         const method = pay ? pay.method : (e.type === 'delivery' ? 'Cash' : null);
@@ -554,7 +567,9 @@ const formatStatementEntries = (stmt, rawOrders, payments) => {
         let description = e.description;
         if (!description) {
             if (e.type === 'delivery') {
-                description = `Order #BT-${orderNumber || ''} delivered (bill Rs ${e.amount?.toLocaleString()})`;
+                description = e.label
+                    ? `#BT-${orderNumber || ''} delivered: ${e.label} — ${amtStr}`
+                    : `Order #BT-${orderNumber || ''} delivered (bill Rs ${e.amount?.toLocaleString()})`;
             } else if (e.type === 'receipt:order') {
                 if (ord?.orderStatus === 'Cancelled' || Math.abs(round2(e.delta)) < 0.01) {
                     description = `Advance payment received for #BT-${orderNumber || ''} — ${amtStr} (${receiptNumber ? `${receiptNumber}, ` : ''}${method || 'Cash'})`;
@@ -623,10 +638,7 @@ const getCustomerProfile = asyncHandler(async (req, res) => {
     let latestActiveStatus = '';
 
     rawOrders.forEach((o) => {
-        if (o.orderStatus === 'Delivered') {
-            const net = o.netAmount != null ? Number(o.netAmount) : (Number(o.subtotal || 0) - Number(o.discountAmount || 0));
-            totalSpent += net;
-        }
+        totalSpent += state.orders.find((s) => s.orderId === String(o._id))?.deliveredValue || 0;
         if (o.orderStatus !== 'Completed' && o.orderStatus !== 'Cancelled' && o.orderStatus !== 'Delivered') {
             activeOrdersCount++;
             if (!latestActiveStatus) {
@@ -634,6 +646,10 @@ const getCustomerProfile = asyncHandler(async (req, res) => {
             }
         }
     });
+
+    if (customer.familyHead) {
+        customer.familyHead = await Customer.findById(customer.familyHead).select(HEAD_CONTACT_FIELDS).lean();
+    }
 
     let latestMeasurementDate = null;
     if (customer.measurements && customer.measurements.length > 0) {

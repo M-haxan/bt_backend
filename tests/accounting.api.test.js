@@ -615,5 +615,45 @@ describe('Accounting API Integration Tests', () => {
         expect(okRes.body.account.duesBalance).toBe(0);
         expect(okRes.body.account.openingDue).toBe(0);
     });
+
+    test('Payments page: money on an open order does not deliver it; Card settles the delivered balance', async () => {
+        const auth = (req) => req.set('Authorization', `Bearer ${adminToken}`);
+        const cust = await Customer.create({ name: 'Payments Page Cust', phone: '03007070707' });
+        const booked = await auth(request(app).post('/api/orders')).send({
+            customer: cust._id,
+            suits: [{ serviceType: 'Shalwar Qameez', price: 3000, fabricDetails: 'Cotton' }],
+            advancePaid: 0
+        }).expect(201);
+
+        const paid = await auth(request(app).post(`/api/orders/${booked.body._id}/payments`))
+            .send({ amount: 1000 }).expect(201);
+        expect(paid.body.order.orderStatus).toBe('Pending');
+        expect(paid.body.order.balanceAmount).toBe(2000);
+
+        const delivered = await auth(request(app).put(`/api/orders/${booked.body._id}/deliver`))
+            .send({ billReceived: 500, paymentMethod: 'Card' }).expect(200);
+        expect(delivered.body.khataBalance).toBe(1500);
+
+        const settled = await auth(request(app).post(`/api/customer/${cust._id}/settle`))
+            .send({ amount: 1500, method: 'Card', orderId: booked.body._id }).expect(200);
+        expect(settled.body.khataBalance).toBe(0);
+        expect((await Order.findById(booked.body._id)).balanceAmount).toBe(0);
+    });
+
+    test('Supplier ledger keeps on-the-spot payment separate from later settlement', async () => {
+        const auth = (req) => req.set('Authorization', `Bearer ${adminToken}`);
+        const sup = await auth(request(app).post('/api/expenses/suppliers'))
+            .send({ name: 'Vendor', shopName: 'Vendor Shop', phone: '0300' }).expect(201);
+        const base = `/api/expenses/suppliers/${sup.body.data._id}`;
+        await auth(request(app).post(`${base}/purchase`)).send({ itemDetails: 'A', amount: 5000, paymentStatus: 'Unpaid' }).expect(201);
+        await auth(request(app).post(`${base}/purchase`)).send({ itemDetails: 'B', amount: 1000, paymentStatus: 'Paid' }).expect(201);
+        await auth(request(app).post(`${base}/pay`)).send({ amount: 5000 }).expect(200);
+
+        const { body } = await auth(request(app).get(`${base}/ledger`)).expect(200);
+        const byItem = (name) => body.ledger.find((e) => e.itemDetails === name);
+        expect(byItem('A')).toMatchObject({ paymentStatus: 'Paid', paidAtPurchase: 0 });
+        expect(byItem('B')).toMatchObject({ paymentStatus: 'Paid', paidAtPurchase: 1000 });
+        expect(body.supplier.balancePayable).toBe(0);
+    });
 });
 

@@ -4,7 +4,8 @@ const catchAsync = require('../middleware/asyncHandler');
 
 // 1. GET - Fetch active shop settings (Auto-seed defaults if not found)
 const getShopSettings = catchAsync(async (req, res) => {
-    let settings = await ShopSetting.findOne();
+    // This route is public: the shop's workload is nobody else's business
+    let settings = await ShopSetting.findOne().select('-capacity');
 
     if (!settings) {
         settings = await ShopSetting.create({

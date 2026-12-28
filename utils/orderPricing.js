@@ -62,9 +62,20 @@ const buildCatalogue = (services) => {
     return { base, addons };
 };
 
+// Whose suit is it? Only the order's customer or someone of the same family.
+// (Older pages send the whole person instead of the id.)
+const resolveWearer = (rawWearer, { customerId, allowedWearers }) => {
+    const id = rawWearer && typeof rawWearer === 'object' && rawWearer._id ? rawWearer._id : rawWearer;
+    if (!id || !mongoose.isValidObjectId(id)) return String(customerId);
+    if (!allowedWearers.has(String(id))) {
+        throw httpError(400, 'A suit can only be for the customer or a member of the same family');
+    }
+    return String(id);
+};
+
 // Takes ONE suit from the request and returns ONLY the fields we allow.
 // Anything else the client sent (wages, worker assignment, QC status, suitNumber ...) is thrown away.
-const cleanSuit = (raw, { customerId, catalogue, canCustomize, existing = null }) => {
+const cleanSuit = (raw, { customerId, allowedWearers, catalogue, canCustomize, existing = null }) => {
     if (!raw || typeof raw !== 'object') {
         throw httpError(400, 'Invalid suit data');
     }
@@ -139,11 +150,11 @@ const cleanSuit = (raw, { customerId, catalogue, canCustomize, existing = null }
             ? raw.staticTags.slice(0, 30).map((t) => toText(t, 60)).filter(Boolean)
             : [],
         customDesign: toText(raw.customDesign, 1000),
-        wearer: mongoose.isValidObjectId(raw.wearer) ? String(raw.wearer) : String(customerId)
+        wearer: resolveWearer(raw.wearer, { customerId, allowedWearers })
     };
 };
 
-const cleanAlterations = (rawAlterations, customerId) => {
+const cleanAlterations = (rawAlterations, { customerId, allowedWearers }) => {
     if (!Array.isArray(rawAlterations)) return [];
     if (rawAlterations.length > MAX_ALTERATIONS_PER_ORDER) {
         throw httpError(400, 'Too many alterations in one order');
@@ -151,7 +162,7 @@ const cleanAlterations = (rawAlterations, customerId) => {
     return rawAlterations.map((a) => ({
         description: toText(a && a.description, 500),
         price: toMoney(a && a.price, 'Alteration price'),
-        wearer: String(customerId)
+        wearer: resolveWearer(a && a.wearer, { customerId, allowedWearers })
     }));
 };
 

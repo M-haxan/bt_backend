@@ -9,7 +9,7 @@ const getAllTailoringServices = catchAsync(async (req, res) => {
 
 // 2. CREATE NEW SERVICE OR CUSTOMIZATION
 const createTailoringService = catchAsync(async (req, res) => {
-    const { itemType, serviceName, price } = req.body;
+    const { itemType, serviceName, price, capacityUnits } = req.body;
 
     if (!serviceName || price === undefined) {
         res.status(400);
@@ -19,7 +19,8 @@ const createTailoringService = catchAsync(async (req, res) => {
     const newService = await TailoringService.create({
         itemType: itemType === 'customization' ? 'customization' : 'service',
         serviceName: serviceName.trim(),
-        price: Number(price) || 0
+        price: Number(price) || 0,
+        ...(capacityUnits !== undefined && { capacityUnits })
     });
 
     res.status(201).json(newService);
@@ -28,7 +29,7 @@ const createTailoringService = catchAsync(async (req, res) => {
 // 3. UPDATE SERVICE OR CUSTOMIZATION
 const updateTailoringService = catchAsync(async (req, res) => {
     const { id } = req.params;
-    const { itemType, serviceName, price, isActive } = req.body;
+    const { itemType, serviceName, price, isActive, capacityUnits } = req.body;
 
     const updated = await TailoringService.findByIdAndUpdate(
         id,
@@ -36,7 +37,8 @@ const updateTailoringService = catchAsync(async (req, res) => {
             ...(itemType && { itemType }),
             ...(serviceName && { serviceName: serviceName.trim() }),
             ...(price !== undefined && { price: Number(price) }),
-            ...(isActive !== undefined && { isActive })
+            ...(isActive !== undefined && { isActive }),
+            ...(capacityUnits !== undefined && { capacityUnits })
         },
         { new: true, runValidators: true }
     );

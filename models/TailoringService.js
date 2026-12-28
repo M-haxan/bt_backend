@@ -16,6 +16,13 @@ const tailoringServiceSchema = new mongoose.Schema({
         required: true,
         default: 0
     },
+    // How many normal suits of work this garment is (Sherwani = 4 ...). Used by the booking calendar.
+    capacityUnits: {
+        type: Number,
+        min: 0,
+        max: 100,
+        default: 1
+    },
     isActive: {
         type: Boolean,
         default: true
