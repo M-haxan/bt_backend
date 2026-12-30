@@ -14,10 +14,17 @@ const pendingItems = (order) => [
     ...order.alterations.map((item) => ({ itemType: 'alteration', item }))
 ].filter(({ item }) => !item.deliveredAt);
 
+// A suit is handed over only after QC: a delivered order is locked, so its karigar could never get the wage.
+const assertPassedQc = (selected) => {
+    const suit = selected.find(({ itemType, item }) => itemType === 'suit' && item.stitchingStatus !== 'Stitched');
+    if (suit) throw httpError(400, `Suit ${suit.item.suitNumber || labelOf('suit', suit.item)} has not passed QC yet. The admin must approve it before it can be delivered.`);
+    return selected;
+};
+
 // Which items are being handed over. No selection at all = everything that is left.
 const selectItems = (order, { suitIds, alterationIds }) => {
     const pending = pendingItems(order);
-    if (suitIds === undefined && alterationIds === undefined) return pending;
+    if (suitIds === undefined && alterationIds === undefined) return assertPassedQc(pending);
 
     const wanted = new Set();
     [suitIds, alterationIds].forEach((ids) => {
@@ -31,7 +38,7 @@ const selectItems = (order, { suitIds, alterationIds }) => {
     if (selected.length !== wanted.size) {
         throw httpError(400, 'A selected suit is already delivered or is not part of this order. Please refresh the page and try again.');
     }
-    return selected;
+    return assertPassedQc(selected);
 };
 
 // The bill value of the selected items. A discount is shared by price; the last hand-over

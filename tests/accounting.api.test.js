@@ -143,6 +143,7 @@ describe('Accounting API Integration Tests', () => {
         expect(custBeforeDeliv.khataBalance).toBe(0);
 
         // Deliver order: billReceived = 2000
+        await Order.updateOne({ _id: orderId }, { $set: { 'suits.$[].stitchingStatus': 'Stitched' } }); // passed QC
         const delivRes = await request(app)
             .put(`/api/orders/${orderId}/deliver`)
             .set('Authorization', `Bearer ${deliveryWorkerToken}`)
@@ -183,7 +184,7 @@ describe('Accounting API Integration Tests', () => {
             paidAmount: 0,
             balanceAmount: 1000,
             orderStatus: 'Pending',
-            suits: [{ serviceType: 'Shalwar Qameez', price: 1000, fabricDetails: 'Cotton', volumeNo: '1' }]
+            suits: [{ serviceType: 'Shalwar Qameez', price: 1000, fabricDetails: 'Cotton', volumeNo: '1', stitchingStatus: 'Stitched' }]
         });
 
         const deliv1 = await request(app)
@@ -206,7 +207,7 @@ describe('Accounting API Integration Tests', () => {
             paidAmount: 0,
             balanceAmount: 2000,
             orderStatus: 'Pending',
-            suits: [{ serviceType: 'Shalwar Qameez', price: 2000, fabricDetails: 'Cotton', volumeNo: '1' }]
+            suits: [{ serviceType: 'Shalwar Qameez', price: 2000, fabricDetails: 'Cotton', volumeNo: '1', stitchingStatus: 'Stitched' }]
         });
 
         const deliv2 = await request(app)
@@ -284,7 +285,7 @@ describe('Accounting API Integration Tests', () => {
             balanceAmount: 2000,
             orderStatus: 'Delivered',
             deliveredAt: new Date(),
-            suits: [{ serviceType: 'Shalwar Qameez', price: 3000, fabricDetails: 'Silk', volumeNo: '1' }]
+            suits: [{ serviceType: 'Shalwar Qameez', price: 3000, fabricDetails: 'Silk', volumeNo: '1', stitchingStatus: 'Stitched' }]
         });
         await Payment.create({
             customer: cust._id,
@@ -361,7 +362,7 @@ describe('Accounting API Integration Tests', () => {
             balanceAmount: 2000,
             orderStatus: 'Delivered',
             deliveredAt: new Date(),
-            suits: [{ serviceType: 'Shalwar Qameez', price: 2000, fabricDetails: 'Silk', volumeNo: '1' }]
+            suits: [{ serviceType: 'Shalwar Qameez', price: 2000, fabricDetails: 'Silk', volumeNo: '1', stitchingStatus: 'Stitched' }]
         });
 
         // Fire two simultaneous settle requests
@@ -413,7 +414,7 @@ describe('Accounting API Integration Tests', () => {
             totalAmount: 1000,
             balanceAmount: 1000,
             orderStatus: 'Pending',
-            suits: [{ serviceType: 'Shalwar Qameez', price: 1000, fabricDetails: 'Cotton', volumeNo: '1' }]
+            suits: [{ serviceType: 'Shalwar Qameez', price: 1000, fabricDetails: 'Cotton', volumeNo: '1', stitchingStatus: 'Stitched' }]
         });
 
         await request(app)
@@ -490,7 +491,7 @@ describe('Accounting API Integration Tests', () => {
             paidAmount: 200,
             balanceAmount: 800,
             orderStatus: 'Pending',
-            suits: [{ serviceType: 'Shalwar Qameez', price: 1000, fabricDetails: 'Cotton', volumeNo: '1' }]
+            suits: [{ serviceType: 'Shalwar Qameez', price: 1000, fabricDetails: 'Cotton', volumeNo: '1', stitchingStatus: 'Stitched' }]
         });
 
         await Payment.create({
@@ -532,7 +533,7 @@ describe('Accounting API Integration Tests', () => {
             balanceAmount: 1000,
             orderStatus: 'Delivered',
             deliveredAt: new Date(Date.now() - 86400000),
-            suits: [{ serviceType: 'Shalwar Qameez', price: 1000, fabricDetails: 'Cotton', volumeNo: '1' }]
+            suits: [{ serviceType: 'Shalwar Qameez', price: 1000, fabricDetails: 'Cotton', volumeNo: '1', stitchingStatus: 'Stitched' }]
         });
 
         const currentOrderA = await Order.create({
@@ -544,7 +545,7 @@ describe('Accounting API Integration Tests', () => {
             paidAmount: 0,
             balanceAmount: 1500,
             orderStatus: 'Completed',
-            suits: [{ serviceType: 'Shalwar Qameez', price: 1500, fabricDetails: 'Latha', volumeNo: '2' }]
+            suits: [{ serviceType: 'Shalwar Qameez', price: 1500, fabricDetails: 'Latha', volumeNo: '2', stitchingStatus: 'Stitched' }]
         });
 
         const orderB = await Order.create({
@@ -557,7 +558,7 @@ describe('Accounting API Integration Tests', () => {
             balanceAmount: 1000,
             orderStatus: 'Delivered',
             deliveredAt: new Date(Date.now() - 86400000),
-            suits: [{ serviceType: 'Shalwar Qameez', price: 1000, fabricDetails: 'Cotton', volumeNo: '3' }]
+            suits: [{ serviceType: 'Shalwar Qameez', price: 1000, fabricDetails: 'Cotton', volumeNo: '3', stitchingStatus: 'Stitched' }]
         });
 
         // 1. Cross-customer order allocation rejected
@@ -630,6 +631,7 @@ describe('Accounting API Integration Tests', () => {
         expect(paid.body.order.orderStatus).toBe('Pending');
         expect(paid.body.order.balanceAmount).toBe(2000);
 
+        await Order.updateOne({ _id: booked.body._id }, { $set: { 'suits.$[].stitchingStatus': 'Stitched' } }); // passed QC
         const delivered = await auth(request(app).put(`/api/orders/${booked.body._id}/deliver`))
             .send({ billReceived: 500, paymentMethod: 'Card' }).expect(200);
         expect(delivered.body.khataBalance).toBe(1500);

@@ -26,8 +26,11 @@ describe('Family group and suit-by-suit delivery', () => {
     const addMember = async (headId, name, relation = 'Son') =>
         (await call('post', `/customer/${headId}/family/members`, { name, relation }).expect(201)).body.member;
     const suit = (price, wearer, serviceType = 'Kurta') => ({ serviceType, price, wearer, fabricDetails: 'Cotton', volumeNo: '1' });
-    const book = async (customer, suits, extra = {}) =>
-        (await call('post', '/orders', { customer, suits, alterations: [], ...extra }).expect(201)).body;
+    const book = async (customer, suits, extra = {}) => {
+        const order = (await call('post', '/orders', { customer, suits, alterations: [], ...extra }).expect(201)).body;
+        await Order.updateOne({ _id: order._id }, { $set: { 'suits.$[].stitchingStatus': 'Stitched' } }); // passed QC
+        return order;
+    };
     const deliver = (order, suitIdx, extra = {}) =>
         call('put', `/orders/${order._id}/deliver`, { suitIds: suitIdx.map((i) => order.suits[i]._id), billReceived: 0, ...extra });
     const khata = async (id) => (await call('get', `/customer/${id}/ledger`).expect(200)).body;
@@ -183,6 +186,22 @@ describe('Family group and suit-by-suit delivery', () => {
         await call('delete', `/orders/${order._id}`).expect(400);
         await call('put', `/workers/suits/${order._id}/${order.suits[1]._id}/reject`, {}).expect(400);
         await call('put', `/workers/suits/${order._id}/${order.suits[0]._id}/reject`, {}).expect(200);
+    });
+
+    test('a suit that has not passed QC cannot be delivered', async () => {
+        const { order } = await ahmedOrder();
+        const setStatus = (i, stitchingStatus) => Order.updateOne({ _id: order._id }, { $set: { [`suits.${i}.stitchingStatus`]: stitchingStatus } });
+        for (const status of ['Pending', 'Assigned', 'Submitted for Inspection', 'Rework Required']) {
+            await setStatus(2, status);
+            const { body } = await deliver(order, [0, 2]).expect(400);
+            expect(body.message).toContain(`${order.suits[2].suitNumber} has not passed QC`);
+        }
+        await call('put', `/orders/${order._id}/deliver`, { billReceived: 0 }).expect(400); // everything that is left
+        expect((await Order.findById(order._id)).deliveries).toHaveLength(0);
+
+        await deliver(order, [0, 1]).expect(200); // the finished ones can go
+        await setStatus(2, 'Stitched');
+        expect((await deliver(order, [2]).expect(200)).body.order.orderStatus).toBe('Delivered');
     });
 
     test('alterations keep their wearer and are delivered like suits', async () => {
