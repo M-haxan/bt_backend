@@ -6,7 +6,7 @@ const sendEmail = require('../utils/sendEmail');
 const catchAsync = require('../middleware/asyncHandler');
 const Session = require('../models/Session');
 const {
-    REFRESH_COOKIE,
+    REFRESH_COOKIES,
     REFRESH_TOKEN_MS,
     ROTATION_GRACE_MS,
     hashToken,
@@ -126,15 +126,32 @@ const loginAdmin = catchAsync(async (req, res) => {
     }
 });
 
+// The login that belongs to the page asking: body.role is 'admin' or 'worker'.
+// Karigars who logged in before they had their own cookie still have it under the admin's name.
+const findCookieSession = async (req) => {
+    const model = { admin: 'User', worker: 'Worker' }[req.body?.role];
+    const names = model === 'User' ? [REFRESH_COOKIES.User]
+        : model === 'Worker' ? [REFRESH_COOKIES.Worker, REFRESH_COOKIES.User]
+        : [REFRESH_COOKIES.User, REFRESH_COOKIES.Worker]; // pages opened before this update send no role
+    for (const cookieName of names) {
+        const token = req.cookies?.[cookieName];
+        if (!token) continue;
+        const incomingHash = hashToken(token);
+        const session = await Session.findOne({
+            $or: [{ refreshTokenHash: incomingHash }, { previousRefreshTokenHash: incomingHash }]
+        });
+        if (session && (!model || session.userModel === model)) return { session, incomingHash, cookieName };
+    }
+    return null;
+};
+
 // 3. LOGOUT (works even if the access token has already expired)
 const logoutAdmin = catchAsync(async (req, res) => {
     // Delete the session identified by the refresh cookie
-    const incoming = req.cookies && req.cookies[REFRESH_COOKIE];
-    if (incoming) {
-        const hashed = hashToken(incoming);
-        await Session.deleteOne({
-            $or: [{ refreshTokenHash: hashed }, { previousRefreshTokenHash: hashed }]
-        });
+    const found = await findCookieSession(req);
+    if (found) {
+        await Session.deleteOne({ _id: found.session._id });
+        clearAuthCookies(res, found.cookieName);
     }
 
     // Fallback if the browser blocked the cookie: use the session id inside the access token.
@@ -151,26 +168,16 @@ const logoutAdmin = catchAsync(async (req, res) => {
         }
     }
 
-    clearAuthCookies(res);
     res.status(200).json({ message: 'Logged out successfully' });
 });
 // 3b. REFRESH ACCESS TOKEN (uses the refresh cookie, rotates it)
 const refreshAccessToken = catchAsync(async (req, res) => {
-    const incoming = req.cookies && req.cookies[REFRESH_COOKIE];
-    if (!incoming) {
-        res.status(401);
-        throw new Error('No refresh token. Please log in again.');
-    }
-
-    const incomingHash = hashToken(incoming);
-    const session = await Session.findOne({
-        $or: [{ refreshTokenHash: incomingHash }, { previousRefreshTokenHash: incomingHash }]
-    });
-
-    if (!session || session.expiresAt <= new Date()) {
+    const found = await findCookieSession(req);
+    if (!found || found.session.expiresAt <= new Date()) {
         res.status(401);
         throw new Error('Session expired. Please log in again.');
     }
+    const { session, incomingHash, cookieName } = found;
 
     const isCurrentToken = session.refreshTokenHash === incomingHash;
 
@@ -182,7 +189,7 @@ const refreshAccessToken = catchAsync(async (req, res) => {
             session.rotatedAt && (Date.now() - session.rotatedAt.getTime()) < ROTATION_GRACE_MS;
         if (!rotatedRecently) {
             await Session.deleteOne({ _id: session._id });
-            clearAuthCookies(res);
+            clearAuthCookies(res, cookieName);
             res.status(401);
             throw new Error('Session invalid. Please log in again.');
         }
@@ -192,7 +199,7 @@ const refreshAccessToken = catchAsync(async (req, res) => {
     const user = await Model.findById(session.user).select('-password');
     if (!user || user.isActive === false) {
         await Session.deleteOne({ _id: session._id });
-        clearAuthCookies(res);
+        clearAuthCookies(res, cookieName);
         res.status(401);
         throw new Error('Account not available. Please contact admin.');
     }
@@ -211,7 +218,7 @@ const refreshAccessToken = catchAsync(async (req, res) => {
             }
         );
         if (rotated) {
-            setRefreshCookie(res, newRefreshToken);
+            setRefreshCookie(res, newRefreshToken, session.userModel);
         }
     }
 

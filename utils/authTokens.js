@@ -5,7 +5,8 @@ const Session = require('../models/Session');
 const ACCESS_TOKEN_TTL = '15m';
 const REFRESH_TOKEN_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const ROTATION_GRACE_MS = 30 * 1000; // see note in refresh controller
-const REFRESH_COOKIE = 'refreshToken';
+// Admin and karigar have a cookie each, so both can be logged in in the same browser
+const REFRESH_COOKIES = { User: 'refreshToken', Worker: 'workerRefreshToken' };
 
 const hashToken = (value) => crypto.createHash('sha256').update(value).digest('hex');
 const generateRefreshToken = () => crypto.randomBytes(48).toString('hex');
@@ -20,8 +21,8 @@ const baseCookieOptions = () => {
 };
 
 // The refresh cookie is only sent to /api/auth/* (not to every request)
-const setRefreshCookie = (res, refreshToken) => {
-    res.cookie(REFRESH_COOKIE, refreshToken, {
+const setRefreshCookie = (res, refreshToken, userModel) => {
+    res.cookie(REFRESH_COOKIES[userModel], refreshToken, {
         ...baseCookieOptions(),
         path: '/api/auth',
         maxAge: REFRESH_TOKEN_MS
@@ -29,8 +30,8 @@ const setRefreshCookie = (res, refreshToken) => {
 };
 
 // Options must match the ones used when the cookie was set, or the browser keeps it.
-const clearAuthCookies = (res) => {
-    res.clearCookie(REFRESH_COOKIE, { ...baseCookieOptions(), path: '/api/auth' });
+const clearAuthCookies = (res, cookieName) => {
+    res.clearCookie(cookieName, { ...baseCookieOptions(), path: '/api/auth' });
     res.clearCookie('jwt', { ...baseCookieOptions(), path: '/' }); // old cookie from the previous version
 };
 
@@ -53,7 +54,7 @@ const startSession = async (req, res, user, userModel) => {
         expiresAt: new Date(Date.now() + REFRESH_TOKEN_MS)
     });
 
-    setRefreshCookie(res, refreshToken);
+    setRefreshCookie(res, refreshToken, userModel);
     return signAccessToken(user, session._id);
 };
 
@@ -65,7 +66,7 @@ const revokeSessions = (userId, exceptSessionId = null) => {
 };
 
 module.exports = {
-    REFRESH_COOKIE,
+    REFRESH_COOKIES,
     REFRESH_TOKEN_MS,
     ROTATION_GRACE_MS,
     hashToken,
