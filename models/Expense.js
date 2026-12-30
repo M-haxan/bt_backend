@@ -59,4 +59,7 @@ const expenseSchema = new mongoose.Schema({
     timestamps: true
 });
 
+// Without these, MongoDB reads the whole collection for every list and count
+expenseSchema.index({ date: -1, createdAt: -1 });
+
 module.exports = mongoose.model('Expense', expenseSchema);

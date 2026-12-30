@@ -36,4 +36,7 @@ const workerPaymentSchema = new mongoose.Schema({
     }
 }, { timestamps: true });
 
+// Without these, MongoDB reads the whole collection for every list and count
+workerPaymentSchema.index({ worker: 1, paymentDate: -1 });
+
 module.exports = mongoose.model('WorkerPayment', workerPaymentSchema);

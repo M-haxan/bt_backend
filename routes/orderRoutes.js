@@ -14,6 +14,7 @@ const {
     cancelOrder,
     refundCancelledOrder
 } = require('../controllers/orderController');
+const { getOrdersDashboard } = require('../controllers/dashboardController');
 const { trackLimiter } = require('../middleware/rateLimiters');
 
 const { upload } = require('../config/cloudinary');
@@ -40,6 +41,9 @@ router.post('/:id/refund', protect, adminOnly, refundCancelledOrder);
 router.route('/:id/payments')
     .get(protect, requirePermission('canCreateOrder', 'canDeliverOrder'), getOrderPayments)
     .post(protect, requirePermission('canCreateOrder', 'canDeliverOrder'), addOrderPayment);
+
+// Admin dashboard: counts and one page of upcoming deliveries
+router.get('/dashboard', protect, adminOnly, getOrdersDashboard);
 
 router.route('/')
     // Book order: admin, or worker with booking permission

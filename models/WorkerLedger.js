@@ -44,4 +44,10 @@ const workerLedgerSchema = new mongoose.Schema({
     }
 }, { timestamps: true });
 
+// Without these, MongoDB reads the whole collection for every list and count
+workerLedgerSchema.index({ worker: 1, status: 1, date: 1 });
+workerLedgerSchema.index({ worker: 1, date: -1, createdAt: -1 });
+workerLedgerSchema.index({ type: 1, date: 1 });
+workerLedgerSchema.index({ orderId: 1 });
+
 module.exports = mongoose.model('WorkerLedger', workerLedgerSchema);

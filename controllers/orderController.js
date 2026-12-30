@@ -229,87 +229,8 @@ const createOrder = catchAsync(async (req, res) => {
     res.status(201).json(populatedOrder);
 });
 
-// 2. READ - Sab Orders Dekhna (Supports DB Pagination, Search, and Status Filter)
-const getAllOrders = catchAsync(async (req, res) => {
-    const { page, limit, search, status, paymentStatus } = req.query;
-    const customerFields = customerFieldsFor(req.user);
-
-    let filter = {};
-
-    // 1. Status Filter
-    if (status && status !== 'All') {
-        if (status === 'PendingQC') {
-            filter['suits.stitchingStatus'] = 'Submitted for Inspection';
-        } else if (status === 'PartlyDelivered') {
-            filter.orderStatus = { $nin: ['Delivered', 'Cancelled'] };
-            filter['deliveries.0'] = { $exists: true };
-        } else if (status === 'Active') {
-            filter.orderStatus = { $nin: ['Delivered', 'Cancelled'] };
-        } else {
-            filter.orderStatus = status;
-        }
-    }
-
-    // 1b. Payment Status Filter (same rules as the paid / partial / unpaid counts below)
-    const PAYMENT_STATUS_FILTERS = {
-        paid: { balanceAmount: 0 },
-        partial: { balanceAmount: { $gt: 0 }, paidAmount: { $gt: 0 } },
-        unpaid: { balanceAmount: { $gt: 0 }, paidAmount: 0 }
-    };
-    if (Object.hasOwn(PAYMENT_STATUS_FILTERS, String(paymentStatus))) {
-        filter.$and = [{ orderStatus: { $ne: 'Cancelled' } }, PAYMENT_STATUS_FILTERS[paymentStatus]];
-    }
-
-    // 2. Search Filter (Customer Name/Phone, Order #, Suit #, Wearer, Fabric, Vol, Design)
-    if (search && search.trim()) {
-        const rawSearch = search.trim();
-        const searchClean = rawSearch.replace(/^#/, '').replace(/^bt[-\s]?/i, '').trim();
-        const regex = new RegExp(rawSearch, 'i');
-        const cleanRegex = new RegExp(searchClean, 'i');
-
-        const customerOr = [{ name: regex }, { phone: cleanRegex }];
-        const digits = rawSearch.replace(/\D/g, '');
-        if (digits) {
-            const num = Number(digits.replace(/^0+/, ''));
-            if (!isNaN(num) && num > 0) {
-                customerOr.push({ phone: num });
-            }
-        }
-
-        const matchingCustomers = await Customer.find({
-            $or: customerOr
-        }).select('_id');
-        const customerIds = matchingCustomers.map(c => c._id);
-
-        const searchOr = [
-            { customer: { $in: customerIds } },
-            { 'suits.wearer': { $in: customerIds } },
-            { 'suits.suitNumber': cleanRegex },
-            { 'suits.fabricDetails': regex },
-            { 'suits.volumeNo': regex },
-            { 'suits.customDesign': regex },
-            { 'suits.staticTags': regex }
-        ];
-
-        if (!isNaN(searchClean) && searchClean !== '') {
-            searchOr.push({ orderNumber: Number(searchClean) });
-        }
-
-        if (filter.$and) {
-            filter.$and.push({ $or: searchOr });
-        } else {
-            filter.$or = searchOr;
-        }
-    }
-
-    // Counts across all categories for tab badges
-    const [totalPendingQCOrders, totalActiveOrders, totalDeliveredOrders, totalAllOrders] = await Promise.all([
-        Order.countDocuments({ 'suits.stitchingStatus': 'Submitted for Inspection' }),
-        Order.countDocuments({ orderStatus: { $nin: ['Delivered', 'Cancelled'] } }),
-        Order.countDocuments({ orderStatus: 'Delivered' }),
-        Order.countDocuments({})
-    ]);
-
+// Money totals for the Payments page
+const getFinancialStats = async () => {
     // Financial Aggregations (Asia/Karachi UTC+5 time zone)
     const now = new Date();
     const karachiMs = now.getTime() + (5 * 60 * 60 * 1000);
@@ -374,7 +295,7 @@ const getAllOrders = catchAsync(async (req, res) => {
     const partialPaidCount = partialResult[0]?.count || 0;
     const partialPaidBalance = partialResult[0]?.balance || 0;
 
-    const financialStats = {
+    return {
         todayCashCollected,
         todayAdvance,
         todayDeliveryCash,
@@ -386,6 +307,80 @@ const getAllOrders = catchAsync(async (req, res) => {
         fullyPaidCount: fullyPaidCount || 0,
         unpaidCount: unpaidCount || 0
     };
+};
+
+// 2. READ - Sab Orders Dekhna (Supports DB Pagination, Search, and Status Filter)
+const getAllOrders = catchAsync(async (req, res) => {
+    const { page, limit, search, status, paymentStatus } = req.query;
+    const customerFields = customerFieldsFor(req.user);
+
+    let filter = {};
+
+    // 1. Status Filter
+    if (status && status !== 'All') {
+        if (status === 'PendingQC') {
+            filter['suits.stitchingStatus'] = 'Submitted for Inspection';
+        } else if (status === 'PartlyDelivered') {
+            filter.orderStatus = { $nin: ['Delivered', 'Cancelled'] };
+            filter['deliveries.0'] = { $exists: true };
+        } else if (status === 'Active') {
+            filter.orderStatus = { $nin: ['Delivered', 'Cancelled'] };
+        } else {
+            filter.orderStatus = status;
+        }
+    }
+
+    // 1b. Payment Status Filter (same rules as the paid / partial / unpaid counts below)
+    const PAYMENT_STATUS_FILTERS = {
+        paid: { balanceAmount: 0 },
+        partial: { balanceAmount: { $gt: 0 }, paidAmount: { $gt: 0 } },
+        unpaid: { balanceAmount: { $gt: 0 }, paidAmount: 0 }
+    };
+    if (Object.hasOwn(PAYMENT_STATUS_FILTERS, String(paymentStatus))) {
+        filter.$and = [{ orderStatus: { $ne: 'Cancelled' } }, PAYMENT_STATUS_FILTERS[paymentStatus]];
+    }
+
+    // 2. Search Filter (Customer Name/Phone, Order #, Suit #, Wearer, Fabric, Vol, Design)
+    if (search && search.trim()) {
+        const rawSearch = search.trim();
+        const searchClean = rawSearch.replace(/^#/, '').replace(/^bt[-\s]?/i, '').trim();
+        const regex = new RegExp(escapeRegex(rawSearch), 'i');
+        const cleanRegex = new RegExp(escapeRegex(searchClean), 'i');
+
+        const customerOr = [{ name: regex }, { phone: cleanRegex }];
+        const digits = rawSearch.replace(/\D/g, '');
+        if (digits) {
+            const num = Number(digits.replace(/^0+/, ''));
+            if (!isNaN(num) && num > 0) {
+                customerOr.push({ phone: num });
+            }
+        }
+
+        const matchingCustomers = await Customer.find({
+            $or: customerOr
+        }).select('_id');
+        const customerIds = matchingCustomers.map(c => c._id);
+
+        const searchOr = [
+            { customer: { $in: customerIds } },
+            { 'suits.wearer': { $in: customerIds } },
+            { 'suits.suitNumber': cleanRegex },
+            { 'suits.fabricDetails': regex },
+            { 'suits.volumeNo': regex },
+            { 'suits.customDesign': regex },
+            { 'suits.staticTags': regex }
+        ];
+
+        if (!isNaN(searchClean) && searchClean !== '') {
+            searchOr.push({ orderNumber: Number(searchClean) });
+        }
+
+        if (filter.$and) {
+            filter.$and.push({ $or: searchOr });
+        } else {
+            filter.$or = searchOr;
+        }
+    }
 
     // If page or limit is provided, perform database-level server-side pagination
     if (page || limit) {
@@ -393,16 +388,32 @@ const getAllOrders = catchAsync(async (req, res) => {
         const pageSize = Math.max(1, parseInt(limit, 10) || 10);
         const skip = (currentPage - 1) * pageSize;
 
-        const totalRecords = await Order.countDocuments(filter);
+        const [
+            totalRecords,
+            orders,
+            financialStats,
+            totalPendingQCOrders,
+            totalActiveOrders,
+            totalDeliveredOrders,
+            totalAllOrders
+        ] = await Promise.all([
+            Order.countDocuments(filter),
+            Order.find(filter)
+                .populate('customer', customerFields)
+                .populate('suits.wearer', customerFields)
+                .populate('alterations.wearer', customerFields)
+                .sort({ bookingDate: -1, createdAt: -1 })
+                .skip(skip)
+                .limit(pageSize),
+            // Only the admin's Payments page shows the money totals; other lists send stats=0
+            req.user.role !== 'admin' || req.query.stats === '0' ? undefined : getFinancialStats(),
+            // Tab badges
+            Order.countDocuments({ 'suits.stitchingStatus': 'Submitted for Inspection' }),
+            Order.countDocuments({ orderStatus: { $nin: ['Delivered', 'Cancelled'] } }),
+            Order.countDocuments({ orderStatus: 'Delivered' }),
+            Order.countDocuments({})
+        ]);
         const totalPages = Math.ceil(totalRecords / pageSize) || 1;
-
-        const orders = await Order.find(filter)
-                       .populate('customer', customerFields)
-            .populate('suits.wearer', customerFields)
-            .populate('alterations.wearer', customerFields)
-            .sort({ bookingDate: -1, createdAt: -1 })
-            .skip(skip)
-            .limit(pageSize);
 
         return res.status(200).json({
             data: orders,

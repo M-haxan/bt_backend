@@ -171,4 +171,13 @@ const orderSchema = new mongoose.Schema({
     }
 }, { timestamps: true });
 
+// Without these, MongoDB reads every order for every list and count
+orderSchema.index({ bookingDate: -1, createdAt: -1 });
+orderSchema.index({ orderStatus: 1, deliveryDate: 1 });
+orderSchema.index({ customer: 1, bookingDate: -1 });
+orderSchema.index({ 'suits.stitchingStatus': 1 });
+orderSchema.index({ 'suits.wearer': 1 });
+orderSchema.index({ 'suits.assignedWorker': 1 });
+orderSchema.index({ 'suits.stitching.assignedWorker': 1 });
+
 module.exports = mongoose.model('Order', orderSchema);

@@ -118,4 +118,6 @@ customerSchema.methods.matchPin = async function (enteredPin) {
     return Number(enteredPin) === this.pin;
 };
 
+customerSchema.index({ createdAt: -1 });
+
 module.exports = mongoose.model('Customer', customerSchema);    

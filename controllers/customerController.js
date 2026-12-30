@@ -23,6 +23,9 @@ const {
     toCoreOrder
 } = require('../services/accountingService');
 
+// A subset of what workers may see, so it is safe for every signed-in user
+const CONTACT_FIELDS = 'customerNumber name phone whatsapp address city familyHead familyNumber relation';
+
 // Token generate karne ka function
 const generateToken = (id) => {
     return jwt.sign({ id }, process.env.JWT_SECRET, {
@@ -269,11 +272,17 @@ const getCustomers = asyncHandler(async (req, res) => {
         });
     }
 
-    // Otherwise, return full array for non-paginated legacy callers (e.g. dropdowns in Order creation)
-       const customers = await Customer.find(query)
-        .select(customerFieldsFor(req.user))
+    // Otherwise every customer: contacts and pickers. view=contacts leaves out the sizes and
+    // preferences, which are most of the data; view=sizes leaves out their old versions.
+    const { view } = req.query;
+    const customers = await Customer.find(query)
+        .select(view === 'contacts' ? CONTACT_FIELDS : customerFieldsFor(req.user))
         .populate('familyHead', HEAD_CONTACT_FIELDS)
-        .sort({ createdAt: -1 });
+        .sort({ createdAt: -1 })
+        .lean();
+    if (view === 'sizes') {
+        customers.forEach((c) => (c.measurements || []).forEach((m) => { delete m.history; }));
+    }
     res.status(200).json(customers);
 });
 

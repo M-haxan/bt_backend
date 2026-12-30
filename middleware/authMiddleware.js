@@ -19,16 +19,17 @@ const protect = catchAsync(async (req, res, next) => {
         const decoded = jwt.verify(token, process.env.JWT_SECRET);
 
         // The session behind this token must still exist (logout deletes it)
-        const sessionActive = decoded.sid && await Session.exists({
-            _id: decoded.sid,
-            expiresAt: { $gt: new Date() }
-        });
+        // (both are read together: this runs on every request)
+        const [sessionActive, adminUser] = await Promise.all([
+            decoded.sid && Session.exists({ _id: decoded.sid, expiresAt: { $gt: new Date() } }),
+            User.findById(decoded.id).select('-password')
+        ]);
         if (!sessionActive) {
             res.status(401);
             throw new Error('Session ended. Please log in again.');
         }
 
-        let user = await User.findById(decoded.id).select('-password');
+        let user = adminUser;
         if (!user) {
             const Worker = require('../models/Worker');
             user = await Worker.findById(decoded.id).select('-password');

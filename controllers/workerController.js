@@ -264,81 +264,95 @@ const getWorkerDashboard = catchAsync(async (req, res) => {
         throw new Error('Worker profile not found');
     }
 
-    // Find all orders that have suits assigned to this worker (in main field or stage fields)
+    // First a light list of this karigar's suits: enough to count, search and pick one page
     const orders = await Order.find({
         $or: [
             { 'suits.assignedWorker': workerId },
-            { 'suits.stitching.assignedWorker': workerId },
-            { 'suits.cutting.assignedWorker': workerId },
-            { 'suits.finishing.assignedWorker': workerId }
+            { 'suits.stitching.assignedWorker': workerId }
         ]
     })
-        .populate('customer')
-        .populate('suits.wearer')
-        .sort({ bookingDate: -1, createdAt: -1 });
+        .select('orderNumber customer suits._id suits.suitNumber suits.fabricDetails suits.wearer suits.assignedWorker suits.stitching.assignedWorker suits.stitchingStatus')
+        .populate('customer', 'name')
+        .populate('suits.wearer', 'name')
+        .sort({ bookingDate: -1, createdAt: -1 })
+        .lean();
+
+    const suitNumberOf = (order, suit, index) =>
+        suit.suitNumber || (order.orderNumber ? `BT-${order.orderNumber}-${index + 1}` : `BT-${index + 1}`);
 
     const allAssigned = [];
     const allInspection = [];
     const allRework = [];
     const allStitched = [];
+    const listOf = {
+        'Stitched': allStitched,
+        'Submitted for Inspection': allInspection,
+        'Rework Required': allRework
+    };
 
-    orders.forEach(order => {
+    orders.forEach((order) => {
         order.suits.forEach((suit, index) => {
-            const isAssigned = (suit.assignedWorker && suit.assignedWorker.toString() === workerId.toString()) ||
-                               (suit.stitching?.assignedWorker && suit.stitching.assignedWorker.toString() === workerId.toString());
-            
-            if (isAssigned) {
-                const suitNum = suit.suitNumber || (order.orderNumber ? `BT-${order.orderNumber}-${index + 1}` : `BT-${index + 1}`);
-                const wearerObj = suit.wearer || order.customer;
-                // A family member without a size must show no size, never the head's
-                const measurementsList = wearerObj?.measurements || [];
-                const prefsObj = (suit.wearer && suit.wearer.stitchingPreferences)
-                    ? suit.wearer.stitchingPreferences
-                    : (order.customer?.stitchingPreferences || {});
-
-                const suitData = {
-                    orderId: order._id,
-                    orderNumber: order.orderNumber,
-                    suitNumber: suitNum,
-                    suitIndex: index + 1,
-                    totalSuitsInOrder: order.suits.length,
-                    bookingDate: order.bookingDate,
-                    deliveryDate: order.deliveryDate,
-                    customerName: order.customer?.name || 'Unknown',
-                    customerPhone: order.customer?.phone || '',
-                    suitId: suit._id,
-                    serviceType: suit.serviceType || 'Shalwar Qameez',
-                    customizations: suit.customizations || [],
-                    fabricDetails: suit.fabricDetails,
-                    volumeNo: suit.volumeNo,
-                    staticTags: suit.staticTags || [],
-                    customDesign: suit.customDesign || '',
-                    designImage: suit.designImage || '',
-                    fabricImage: suit.fabricImage,
-                    wearerName: suit.wearer?.name || order.customer?.name || 'Unknown',
-                    wearer: wearerObj,
-                    measurements: measurementsList,
-                    stitchingPreferences: prefsObj,
-                    price: suit.price,
-                    stitchingStatus: suit.stitchingStatus,
-                    reworkNotes: suit.stitching?.reworkNotes || '',
-                    cutting: suit.cutting,
-                    stitching: suit.stitching,
-                    finishing: suit.finishing
-                };
-
-                if (suit.stitchingStatus === 'Stitched') {
-                    allStitched.push(suitData);
-                } else if (suit.stitchingStatus === 'Submitted for Inspection') {
-                    allInspection.push(suitData);
-                } else if (suit.stitchingStatus === 'Rework Required') {
-                    allRework.push(suitData);
-                } else {
-                    allAssigned.push(suitData);
-                }
-            }
+            const isAssigned = [suit.assignedWorker, suit.stitching?.assignedWorker]
+                .some((id) => id && String(id) === String(workerId));
+            if (!isAssigned) return;
+            (listOf[suit.stitchingStatus] || allAssigned).push({
+                orderId: order._id,
+                suitId: suit._id,
+                index,
+                orderNumber: order.orderNumber,
+                suitNumber: suitNumberOf(order, suit, index),
+                customerName: order.customer?.name || 'Unknown',
+                wearerName: suit.wearer?.name || order.customer?.name || 'Unknown',
+                fabricDetails: suit.fabricDetails
+            });
         });
     });
+
+    // Everything the job card needs, read only for the suits of the open page
+    const loadSuits = async (rows) => {
+        const fullOrders = await Order.find({ _id: { $in: rows.map((row) => row.orderId) } })
+            .populate('customer')
+            .populate('suits.wearer');
+        const byId = new Map(fullOrders.map((order) => [String(order._id), order]));
+
+        return rows.filter((row) => byId.get(String(row.orderId))?.suits[row.index]).map(({ orderId, index, suitNumber }) => {
+            const order = byId.get(String(orderId));
+            const suit = order.suits[index];
+            const wearerObj = suit.wearer || order.customer;
+
+            return {
+                orderId: order._id,
+                orderNumber: order.orderNumber,
+                suitNumber,
+                suitIndex: index + 1,
+                totalSuitsInOrder: order.suits.length,
+                bookingDate: order.bookingDate,
+                deliveryDate: order.deliveryDate,
+                customerName: order.customer?.name || 'Unknown',
+                customerPhone: order.customer?.phone || '',
+                suitId: suit._id,
+                serviceType: suit.serviceType || 'Shalwar Qameez',
+                customizations: suit.customizations || [],
+                fabricDetails: suit.fabricDetails,
+                volumeNo: suit.volumeNo,
+                staticTags: suit.staticTags || [],
+                customDesign: suit.customDesign || '',
+                designImage: suit.designImage || '',
+                fabricImage: suit.fabricImage,
+                wearerName: suit.wearer?.name || order.customer?.name || 'Unknown',
+                wearer: wearerObj,
+                // A family member without a size must show no size, never the head's
+                measurements: wearerObj?.measurements || [],
+                stitchingPreferences: suit.wearer?.stitchingPreferences || order.customer?.stitchingPreferences || {},
+                price: suit.price,
+                stitchingStatus: suit.stitchingStatus,
+                reworkNotes: suit.stitching?.reworkNotes || '',
+                cutting: suit.cutting,
+                stitching: suit.stitching,
+                finishing: suit.finishing
+            };
+        });
+    };
 
     // Fetch all pending ledger entries for this worker
     const pendingEntries = await WorkerLedger.find({ worker: workerId, status: 'Pending' });
@@ -383,7 +397,14 @@ const getWorkerDashboard = catchAsync(async (req, res) => {
     const totalRecords = filteredTabList.length;
     const totalPages = Math.ceil(totalRecords / pageSize) || 1;
     const skip = (currentPage - 1) * pageSize;
-    const paginatedSuits = filteredTabList.slice(skip, skip + pageSize);
+    const pageRows = filteredTabList.slice(skip, skip + pageSize);
+    // The job card also flips through this karigar's other suits of the same order
+    const pageOrderIds = new Set(pageRows.map((row) => String(row.orderId)));
+    const orderSuits = await loadSuits(
+        [...allAssigned, ...allInspection, ...allRework, ...allStitched].filter((row) => pageOrderIds.has(String(row.orderId)))
+    );
+    const bySuitId = new Map(orderSuits.map((suit) => [String(suit.suitId), suit]));
+    const paginatedSuits = pageRows.map((row) => bySuitId.get(String(row.suitId))).filter(Boolean);
 
     res.status(200).json({
         worker: {
@@ -418,10 +439,7 @@ const getWorkerDashboard = catchAsync(async (req, res) => {
             totalPages,
             pageSize
         },
-        assignedSuits: allAssigned,
-        underInspectionSuits: allInspection,
-        reworkSuits: allRework,
-        stitchedSuits: allStitched
+        orderSuits
     });
 });
 
@@ -825,8 +843,83 @@ const getFinancialSummary = catchAsync(async (req, res) => {
         if (start) orderQuery.bookingDate.$gte = start;
         if (end) orderQuery.bookingDate.$lte = end;
     }
-    const orders = await Order.find(orderQuery);
-    
+    const period = {};
+    if (start) period.$gte = start;
+    if (end) period.$lte = end;
+    const inDates = start || end ? { date: period } : {};
+
+    // Nothing below depends on another result, so everything is read at the same time
+    const [
+        orders,
+        handedOverOrders,
+        activePipelineOrders,
+        customerDuesAgg,
+        cashByKind,
+        wagesByStatus,
+        pendingByWorker,
+        shopExpenses,
+        supplierTotals,
+        supplierLedgerByType
+    ] = await Promise.all([
+        Order.find(orderQuery)
+            .select('suits.assignedWorker suits.stitchingStatus suits.stitching.isSelf suits.stitching.assignedWorker suits.cutting.isSelf suits.cutting.status')
+            .lean(),
+        Order.find({
+            orderStatus: { $ne: 'Cancelled' },
+            $or: [{ orderStatus: 'Delivered' }, { 'deliveries.0': { $exists: true } }]
+        })
+            .select('orderStatus netAmount subtotal discountAmount deliveredAt receivedAtDelivery updatedAt createdAt deliveries.date deliveries.items')
+            .lean(),
+        Order.find({ orderStatus: { $nin: ['Delivered', 'Cancelled'] } })
+            .select('netAmount totalAmount discountAmount paidAmount advancePaid deliveries.amount')
+            .lean(),
+        Customer.aggregate([
+            { $group: { _id: null, total: { $sum: { $ifNull: ['$duesBalance', 0] } } } }
+        ]),
+        // Cash receiving (Advance + delivery + counter collections - active cash only)
+        Payment.aggregate([
+            { $match: { status: 'active', kind: { $in: ['receipt', 'refund'] }, ...inDates } },
+            { $group: { _id: '$kind', total: { $sum: '$amount' } } }
+        ]),
+        WorkerLedger.aggregate([
+            { $match: { type: { $in: ['suit', 'advance'] }, ...inDates } },
+            { $group: { _id: { type: '$type', paid: { $eq: ['$status', 'Paid'] } }, total: { $sum: '$amount' } } }
+        ]),
+        WorkerLedger.aggregate([
+            { $match: { status: 'Pending' } },
+            {
+                $group: {
+                    _id: '$worker',
+                    net: { $sum: { $cond: [{ $eq: ['$type', 'suit'] }, '$amount', { $multiply: ['$amount', -1] }] } }
+                }
+            },
+            { $lookup: { from: Worker.collection.name, localField: '_id', foreignField: '_id', as: 'worker' } },
+            { $match: { 'worker.0': { $exists: true } } }
+        ]),
+        // Direct Shop Expenses & Material Expenses (Exclude duplicate vendor settlement payments)
+        Expense.aggregate([
+            { $match: { title: { $not: /^Vendor Payment/i }, ...inDates } },
+            { $group: { _id: null, total: { $sum: '$amount' } } }
+        ]),
+        Supplier.aggregate([
+            {
+                $group: {
+                    _id: null,
+                    payable: { $sum: '$balancePayable' },
+                    purchases: { $sum: '$totalPurchases' },
+                    paid: { $sum: '$totalPaid' }
+                }
+            }
+        ]),
+        start || end
+            ? SupplierLedger.aggregate([
+                { $match: inDates },
+                { $group: { _id: '$type', total: { $sum: '$amount' } } }
+            ])
+            : []
+    ]);
+    const totalOf = (rows, id) => rows.find((r) => r._id === id)?.total || 0;
+
     let totalSuitsCount = 0;
     
     let ownerStitchedCount = 0;
@@ -852,7 +945,8 @@ const getFinancialSummary = catchAsync(async (req, res) => {
                 }
 
                 // Cutting analysis
-                if (suit.cutting?.isSelf) {
+                // lean() does not fill in the default (true) of orders older than this field
+                if (suit.cutting?.isSelf ?? true) {
                     if (suit.cutting?.status === 'Completed' || suit.stitchingStatus === 'Stitched') {
                         ownerCuttingCount++;
                     }
@@ -873,11 +967,6 @@ const getFinancialSummary = catchAsync(async (req, res) => {
         const d = new Date(date);
         return !isNaN(d.getTime()) && !(start && d < start) && !(end && d > end);
     };
-    const handedOverOrders = await Order.find({
-        orderStatus: { $ne: 'Cancelled' },
-        $or: [{ orderStatus: 'Delivered' }, { 'deliveries.0': { $exists: true } }]
-    }).lean();
-
     let totalRevenue = 0;
     let deliveredOrdersCount = 0;
     handedOverOrders.map(toCoreOrder).forEach((order) => {
@@ -888,15 +977,9 @@ const getFinancialSummary = catchAsync(async (req, res) => {
     });
 
     // 1c. Live Customer Receivables (Delivered order dues + legacy opening dues = sum of Customer.duesBalance)
-    const customerDuesAgg = await Customer.aggregate([
-        { $group: { _id: null, total: { $sum: { $ifNull: ['$duesBalance', 0] } } } }
-    ]);
     const totalBalanceReceivable = Math.max(0, customerDuesAgg[0]?.total || 0);
 
     // 1d. Active / Undelivered Orders Pipeline (Informational only — excluded from Revenue & Receivable)
-    const activePipelineOrders = await Order.find({
-        orderStatus: { $nin: ['Delivered', 'Cancelled'] }
-    }).lean();
     let pipelineTotalValue = 0;
     let pipelineAdvancePaid = 0;
     let pipelineRemaining = 0;
@@ -914,67 +997,19 @@ const getFinancialSummary = catchAsync(async (req, res) => {
         pipelineRemaining += Math.max(0, openValue - openPaid);
     });
 
-    // Cash receiving (Advance + delivery + counter collections - active cash only)
-    const basePaymentQuery = {
-        status: 'active',
-        kind: { $in: ['receipt', 'refund'] }
-    };
-    if (start || end) {
-        basePaymentQuery.date = {};
-        if (start) basePaymentQuery.date.$gte = start;
-        if (end) basePaymentQuery.date.$lte = end;
-    }
-
-    const periodPayments = await Payment.find(basePaymentQuery);
-    let cashNet = 0;
-    periodPayments.forEach(p => {
-        if (p.kind === 'receipt') cashNet += (p.amount || 0);
-        else if (p.kind === 'refund') cashNet -= (p.amount || 0);
-    });
-
-    const totalAdvanceReceived = Math.max(0, cashNet);
+    const totalAdvanceReceived = Math.max(0, totalOf(cashByKind, 'receipt') - totalOf(cashByKind, 'refund'));
 
     // 2. Worker Ledgers Financials (Expenses)
-    const workerLedgerQuery = {};
-    if (start || end) {
-        workerLedgerQuery.date = {};
-        if (start) workerLedgerQuery.date.$gte = start;
-        if (end) workerLedgerQuery.date.$lte = end;
-    }
-    const suitLedgers = await WorkerLedger.find({ ...workerLedgerQuery, type: 'suit' });
-    const advanceLedgers = await WorkerLedger.find({ ...workerLedgerQuery, type: 'advance' });
-
-    let totalWorkerWagesIncurred = 0;
-    let totalWorkerWagesPaid = 0;
-    let totalWorkerWagesPending = 0;
-
-    suitLedgers.forEach(entry => {
-        totalWorkerWagesIncurred += entry.amount;
-        if (entry.status === 'Paid') {
-            totalWorkerWagesPaid += entry.amount;
-        } else {
-            totalWorkerWagesPending += entry.amount;
-        }
-    });
-
-    let totalAdvancesGiven = 0;
-    advanceLedgers.forEach(entry => {
-        totalAdvancesGiven += entry.amount;
-    });
+    const ledgerTotal = (type, paid) => wagesByStatus
+        .filter((r) => r._id.type === type && (paid === undefined || r._id.paid === paid))
+        .reduce((sum, r) => sum + r.total, 0);
+    const totalWorkerWagesPaid = ledgerTotal('suit', true);
+    const totalWorkerWagesPending = ledgerTotal('suit', false);
+    const totalWorkerWagesIncurred = totalWorkerWagesPaid + totalWorkerWagesPending;
+    const totalAdvancesGiven = ledgerTotal('advance');
 
     // 2b. Live karigar payable (not limited to the period): unpaid wages minus pending advances,
     // worked out per karigar so one karigar's extra advance never hides what another is owed.
-    const pendingByWorker = await WorkerLedger.aggregate([
-        { $match: { status: 'Pending' } },
-        {
-            $group: {
-                _id: '$worker',
-                net: { $sum: { $cond: [{ $eq: ['$type', 'suit'] }, '$amount', { $multiply: ['$amount', -1] }] } }
-            }
-        },
-        { $lookup: { from: Worker.collection.name, localField: '_id', foreignField: '_id', as: 'worker' } },
-        { $match: { 'worker.0': { $exists: true } } }
-    ]);
     let totalWorkerNetPayable = 0;
     let totalWorkerAdvanceOutstanding = 0;
     pendingByWorker.forEach(({ net }) => {
@@ -982,50 +1017,13 @@ const getFinancialSummary = catchAsync(async (req, res) => {
         else totalWorkerAdvanceOutstanding -= net;
     });
 
-    // 3. Direct Shop Expenses & Material Expenses (Exclude duplicate vendor settlement payments)
-    const expenseQuery = {
-        title: { $not: /^Vendor Payment/i }
-    };
-    if (start || end) {
-        expenseQuery.date = {};
-        if (start) expenseQuery.date.$gte = start;
-        if (end) expenseQuery.date.$lte = end;
-    }
-    const allExpenses = await Expense.find(expenseQuery);
-    let totalShopExpenses = 0;
-    allExpenses.forEach(exp => {
-        totalShopExpenses += (exp.amount || 0);
-    });
+    // 3. Direct Shop Expenses & Material Expenses
+    const totalShopExpenses = shopExpenses[0]?.total || 0;
 
     // 4. Supplier Material Outstanding Debt (Abhi deny hain Material walon ko)
-    let totalSupplierPayable = 0;
-    let totalSupplierPurchases = 0;
-    let totalSupplierPaid = 0;
-
-    if (start || end) {
-        const supLedgerQuery = {};
-        supLedgerQuery.date = {};
-        if (start) supLedgerQuery.date.$gte = start;
-        if (end) supLedgerQuery.date.$lte = end;
-
-        const periodPurchases = await SupplierLedger.find({ ...supLedgerQuery, type: 'purchase' });
-        const periodPayments = await SupplierLedger.find({ ...supLedgerQuery, type: 'payment' });
-
-        periodPurchases.forEach(p => { totalSupplierPurchases += (p.amount || 0); });
-        periodPayments.forEach(p => { totalSupplierPaid += (p.amount || 0); });
-
-        const allSuppliers = await Supplier.find({});
-        allSuppliers.forEach(sup => {
-            totalSupplierPayable += (sup.balancePayable || 0);
-        });
-    } else {
-        const allSuppliers = await Supplier.find({});
-        allSuppliers.forEach(sup => {
-            totalSupplierPayable += (sup.balancePayable || 0);
-            totalSupplierPurchases += (sup.totalPurchases || 0);
-            totalSupplierPaid += (sup.totalPaid || 0);
-        });
-    }
+    const totalSupplierPayable = supplierTotals[0]?.payable || 0; // live, not limited to the period
+    const totalSupplierPurchases = start || end ? totalOf(supplierLedgerByType, 'purchase') : supplierTotals[0]?.purchases || 0;
+    const totalSupplierPaid = start || end ? totalOf(supplierLedgerByType, 'payment') : supplierTotals[0]?.paid || 0;
 
     // Total Kharcha = Worker Wages + Shop Expenses (Rent, Bills, Materials, etc.)
     const totalKharcha = totalWorkerWagesIncurred + totalShopExpenses;
@@ -1422,9 +1420,11 @@ const getWorkerDetails = catchAsync(async (req, res) => {
 
     // Find all orders that have suits assigned to this worker
     const orders = await Order.find({ 'suits.assignedWorker': workerId })
-        .populate('customer')
-        .populate('suits.wearer')
-        .sort({ bookingDate: -1 });
+        .select('orderNumber bookingDate deliveryDate customer suits._id suits.assignedWorker suits.wearer suits.fabricDetails suits.volumeNo suits.price suits.stitchingStatus')
+        .populate('customer', 'name')
+        .populate('suits.wearer', 'name')
+        .sort({ bookingDate: -1 })
+        .lean();
 
     const assignedSuits = [];
     const stitchedSuits = [];

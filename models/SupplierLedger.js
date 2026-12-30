@@ -54,4 +54,7 @@ const supplierLedgerSchema = new mongoose.Schema({
     timestamps: true
 });
 
+// Without these, MongoDB reads the whole collection for every list and count
+supplierLedgerSchema.index({ supplier: 1, date: -1, createdAt: -1 });
+
 module.exports = mongoose.model('SupplierLedger', supplierLedgerSchema);

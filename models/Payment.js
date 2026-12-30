@@ -110,6 +110,7 @@ paymentSchema.pre('validate', function () {
 });
 
 paymentSchema.index({ customer: 1, date: 1 });
+paymentSchema.index({ status: 1, kind: 1, date: 1 });
 
 module.exports = mongoose.model('Payment', paymentSchema);
 

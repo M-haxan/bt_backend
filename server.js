@@ -5,6 +5,7 @@ const cors = require('cors');
 const connectDB = require('./config/db');
 const { errorHandler } = require('./middleware/errorMiddleware');
 const helmet = require('helmet');
+const compression = require('compression');
 const sanitizeInput = require('./middleware/sanitizeInput');
 const { apiLimiter } = require('./middleware/rateLimiters');
 
@@ -27,11 +28,13 @@ const corsOptions = {
     origin: allowedOrigins,
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-    optionsSuccessStatus: 200 // For legacy browser support
+    optionsSuccessStatus: 200, // For legacy browser support
+    maxAge: 7200 // the browser asks for permission once in 2 hours, not before every request
 };
 
 app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } })); // safe security headers
 app.use(cors(corsOptions));
+app.use(compression());                      // lists travel several times smaller
 app.use('/api', apiLimiter);                 // global rate limit
 app.use(express.json({ limit: '1mb' }));     // was unlimited-ish before
 app.use(sanitizeInput);                      // strips $operators from request bodies
