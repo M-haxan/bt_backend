@@ -13,6 +13,7 @@ const { validatePassword } = require('./authController');
 const { revokeSessions } = require('../utils/authTokens');
 const escapeRegex = require('../utils/escapeRegex');
 const httpError = require('../utils/httpError');
+const { parseOrderNumber, wordRegexes } = require('../utils/orderSearch');
 const { runInTransaction } = require('../utils/withTransaction');
 const { toCoreOrder } = require('../services/accountingService');
 const { deliveriesOf } = require('../services/accountingCore');
@@ -374,16 +375,14 @@ const getWorkerDashboard = catchAsync(async (req, res) => {
     // Search filter
     const applySearch = (list) => {
         if (!search || !search.trim()) return list;
-        const q = search.trim().toLowerCase();
-        const cleanQ = q.replace(/^#/, '').replace(/^bt[-\s]?/i, '');
-        return list.filter(item => {
-            const suitIdStr = (item.suitNumber || '').toLowerCase();
-            const orderNumStr = (item.orderNumber || '').toString().toLowerCase();
-            const customerName = (item.customerName || '').toLowerCase();
-            const wearerName = (item.wearerName || '').toLowerCase();
-            const fabric = (item.fabricDetails || '').toLowerCase();
-            return suitIdStr.includes(q) || suitIdStr.includes(cleanQ) || orderNumStr === cleanQ || customerName.includes(q) || wearerName.includes(q) || fabric.includes(q);
-        });
+        const order = parseOrderNumber(search);
+        if (order) {
+            return list.filter(item => item.orderNumber === order.orderNumber
+                && (order.suit === null || String(item.suitNumber).endsWith(`-${order.suit}`)));
+        }
+        const words = wordRegexes(search);
+        const hasAllWords = (text) => words.every(word => word.test(text || ''));
+        return list.filter(item => hasAllWords(item.customerName) || hasAllWords(item.wearerName) || hasAllWords(item.fabricDetails));
     };
 
     let selectedList = allAssigned;

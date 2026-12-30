@@ -8,7 +8,7 @@ const WorkerLedger = require('../models/WorkerLedger');
 const TailoringService = require('../models/TailoringService');
 const catchAsync = require('../middleware/asyncHandler');
 const httpError = require('../utils/httpError');
-const escapeRegex = require('../utils/escapeRegex');
+const { buildOrderSearch } = require('../utils/orderSearch');
 const { customerFieldsFor } = require('../utils/customerFields');
 const { runInTransaction } = require('../utils/withTransaction');
 const { computeState, allocateDues } = require('../services/accountingCore');
@@ -340,46 +340,9 @@ const getAllOrders = catchAsync(async (req, res) => {
         filter.$and = [{ orderStatus: { $ne: 'Cancelled' } }, PAYMENT_STATUS_FILTERS[paymentStatus]];
     }
 
-    // 2. Search Filter (Customer Name/Phone, Order #, Suit #, Wearer, Fabric, Vol, Design)
-    if (search && search.trim()) {
-        const rawSearch = search.trim();
-        const searchClean = rawSearch.replace(/^#/, '').replace(/^bt[-\s]?/i, '').trim();
-        const regex = new RegExp(escapeRegex(rawSearch), 'i');
-        const cleanRegex = new RegExp(escapeRegex(searchClean), 'i');
-
-        const customerOr = [{ name: regex }, { phone: cleanRegex }];
-        const digits = rawSearch.replace(/\D/g, '');
-        if (digits) {
-            const num = Number(digits.replace(/^0+/, ''));
-            if (!isNaN(num) && num > 0) {
-                customerOr.push({ phone: num });
-            }
-        }
-
-        const matchingCustomers = await Customer.find({
-            $or: customerOr
-        }).select('_id');
-        const customerIds = matchingCustomers.map(c => c._id);
-
-        const searchOr = [
-            { customer: { $in: customerIds } },
-            { 'suits.wearer': { $in: customerIds } },
-            { 'suits.suitNumber': cleanRegex },
-            { 'suits.fabricDetails': regex },
-            { 'suits.volumeNo': regex },
-            { 'suits.customDesign': regex },
-            { 'suits.staticTags': regex }
-        ];
-
-        if (!isNaN(searchClean) && searchClean !== '') {
-            searchOr.push({ orderNumber: Number(searchClean) });
-        }
-
-        if (filter.$and) {
-            filter.$and.push({ $or: searchOr });
-        } else {
-            filter.$or = searchOr;
-        }
+    // 2. Search Filter (order number, phone, name, then cloth and design)
+    if (search && String(search).trim()) {
+        filter.$and = [...(filter.$and || []), await buildOrderSearch(Customer, search)];
     }
 
     // If page or limit is provided, perform database-level server-side pagination

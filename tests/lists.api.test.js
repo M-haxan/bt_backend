@@ -83,6 +83,58 @@ describe('Lists that must stay small and correct', () => {
         expect(body.pagination.totalRecords).toBe(8);
         await admin(`/orders?page=1&search=${encodeURIComponent('+92')}`).expect(200);
     });
+    describe('orders search', () => {
+        const find = async (search, extra = '', call = admin) =>
+            (await call(`/orders?page=1&limit=50&search=${encodeURIComponent(search)}${extra}`).expect(200)).body.data.map((o) => o.orderNumber).sort((a, b) => a - b);
+
+        beforeAll(async () => {
+            const head = await Customer.create({ customerNumber: 1002, name: 'Khuzaima  Khan', phone: '0321-5551234' });
+            const son = await Customer.create({ customerNumber: 1003, name: 'Afaq Khan', phone: '+923335556789' });
+            const other = await Customer.create({ customerNumber: 1004, name: 'Khalid', phone: '03455550005' });
+            const book = (orderNumber, customerId, wearer, fabricDetails) => Order.create({
+                orderNumber, customer: customerId, netAmount: 1000, balanceAmount: 1000,
+                suits: [1, 2].map((n) => ({ suitNumber: `BT-${orderNumber}-${n}`, fabricDetails, volumeNo: '5', price: 500, wearer, stitchingStatus: 'Assigned', assignedWorker: worker._id }))
+            });
+            await book(15, head._id, son._id, 'Wash and Wear');
+            await book(51, other._id, other._id, 'Ahmed Fabrics');
+            await book(1234, other._id, other._id, 'Boski');
+        });
+        afterAll(async () => {
+            await Order.deleteMany({ orderNumber: { $in: [15, 51, 1234] } });
+            await Customer.deleteMany({ customerNumber: { $in: [1002, 1003, 1004] } });
+        });
+
+        test.each(['5', '#5', 'BT-5', 'bt5', 'bt 5', '#BT-5', ' 5 ', 'BT-5-1', '5-1'])('"%s" is only order 5', async (text) => {
+            expect(await find(text)).toEqual([5]);
+        });
+        test('an order number that does not exist finds nothing', async () => {
+            expect(await find('BT-999')).toEqual([]);
+            expect(await find('999')).toEqual([]);
+        });
+        test.each([['Khuzaima', [15]], ['khuzaima khan', [15]], ['Khan Khuzaima', [15]], ['Afaq', [15]], ['Kha', [15, 51, 1234]], ['halid', [51, 1234]], ['Nobody', []]])('name "%s"', async (text, orders) => {
+            expect(await find(text)).toEqual(orders);
+        });
+        test('a customer name does not bring other people whose cloth has that word', async () => {
+            expect(await find('Ahmed')).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+            expect(await find('Boski')).toEqual([1234]);
+        });
+        test.each(['03215551234', '0321 5551234', '+923215551234', '923215551234', '3215551234', '0321'])('phone "%s"', async (text) => {
+            expect(await find(text)).toEqual([15]);
+        });
+        test('a phone saved with +92 is found with 0', async () => {
+            expect(await find('03335556789')).toEqual([15]);
+        });
+        test('four digits can be an order number or the end of a phone', async () => {
+            expect(await find('1234')).toEqual([15, 1234]);
+            expect(await find('BT-1234')).toEqual([1234]);
+        });
+        test('works together with the status filter and for a karigar', async () => {
+            expect(await find('BT-7', '&status=Active')).toEqual([]);
+            expect(await find('BT-7', '&status=Delivered')).toEqual([7]);
+            expect(await find('5', '&paymentStatus=unpaid')).toEqual([5]);
+            expect(await find('Afaq', '', karigar)).toEqual([15]);
+        });
+    });
     test('customer views leave out what the screen does not need', async () => {
         const [contact] = (await admin('/customer?view=contacts').expect(200)).body;
         expect(contact).toMatchObject({ name: 'Ahmed (Multan)', phone: '03007286277' });
